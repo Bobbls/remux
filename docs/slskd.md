@@ -2,10 +2,17 @@
 
 The `slskd` addon acquires missing tracks through slskd's batch API. Each candidate
 gets a unique `remux-acquire/<UUID>` destination, so racing peers cannot overwrite
-each other. The server checks the advertised byte count, decodes the entire audio
-file, and checks duration before atomically publishing the file and probe manifest
-under `<data_dir>/music/slskd/`. Subsequent playback reuses the persisted stream or
-manifest, including after a restart and when Soulseek is offline.
+each other. As soon as a peer is selected, Remux gives the client a range-capable
+stream of slskd's growing partial file while a background worker finishes the
+transfer. The completed file is checked against its advertised byte count,
+decoded, and checked for duration before Remux publishes it and its private probe
+manifest. By default, audio is stored under `<data_dir>/music/slskd/`. Set
+`shared_music_dir` to one or more comma-separated directories inside slskd shares
+to store acquired audio there, where other Soulseek peers can download it. Remux
+chooses the configured directory with the most free space. The manifest remains private.
+Subsequent playback reuses the persisted stream or manifest, including after a
+restart and when Soulseek is offline. Remux coalesces share-index refreshes after
+new acquisitions and does not wait for the scan before playback.
 
 These files are a permanent acquired library, separate from the evictable HTTP
 music cache. Provision disk space accordingly. `music_cache_entry_bytes` limits
@@ -20,6 +27,10 @@ Add **Soulseek (slskd)** in the Remux dashboard. Configure:
 - `api_key`: a slskd readwrite API key.
 - `download_dir`: slskd's completed downloads directory as mounted in Remux.
   Both services need access to this shared volume.
+- `shared_music_dir`: optional comma-separated permanent audio destinations
+  inside slskd's configured shared folders. Remux stores files under artist
+  folders on the destination with most free space and asks slskd to refresh its
+  share index after acquisitions.
 - `formats`: preferred formats, default `flac,m4a,mp3,ogg,opus`.
 - `min_bitrate`: minimum reported lossy bitrate, default 192 kbps.
 - `acquire_timeout_secs`: total acquisition budget, default 40 seconds.
@@ -33,12 +44,19 @@ if cold Soulseek transfers need that long. Warm playback does not wait this budg
 progress reports containing `NowPlayingQueue` warm the next tracks through the
 same user-scoped stream resolver. Prefetch is bounded to two concurrent jobs and
 repeated reports are deduplicated for 60 seconds. Clients omitting their queue
-cannot benefit from lookahead.
+cannot benefit from lookahead. A search collects up to 32 offers for at most 750 ms,
+then retries title-only if the artist-plus-title search returns no acceptable copy.
+The initial stream no longer waits for the complete file or its decode check;
+it begins as soon as peer discovery selects a source and slskd starts writing.
+Peer discovery and the first Soulseek response still determine cold-start latency.
+To target subsecond starts throughout a queue, retain and prefetch the queued
+tracks before they are played.
 
 ## Fork
 
 The fork starts at upstream `e42a525d700d6dc343f316447803138b8ea2fbe3`.
-`deploy/slskd/acquisition-concurrency.patch` preserves the complete changes and tests;
+`deploy/slskd/acquisition-concurrency.patch` and
+`deploy/slskd/progressive-streaming.patch` preserve the fork changes and tests;
 `deploy/slskd/build.sh` runs the React UI tests/build and the focused .NET tests, then
 publishes the executable with its matching `wwwroot` assets. It requires Node/npm and
 the .NET 10 SDK, and keeps build files on disk rather than `/tmp`. Its opt-in settings are:
@@ -52,6 +70,9 @@ SLSKD_API_CONCURRENCY_WAIT_MS=2000
 Unset values retain upstream limits of 2 download operations, 1 search operation,
 and immediate rejection when busy. Waiting API callers honor request cancellation.
 Increasing these limits alone does not establish a playback latency guarantee.
+The progressive patch exposes authenticated batch paths so Remux can stream the
+incomplete file while slskd writes it. The writer permits local readers while
+keeping the transfer exclusive to one writer.
 
 ## Verification
 

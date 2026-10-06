@@ -94,6 +94,9 @@ pub(crate) fn stream_probe_cache_tag(stream: &db::Media) -> Uuid {
         crate::stream::StreamDescriptor::Opendal { addon_id, path } => {
             format!("opendal:{addon_id}:{path}")
         }
+        crate::stream::StreamDescriptor::SlskdGrowing { batch_id, .. } => {
+            format!("slskd:{batch_id}")
+        }
     };
     let identity = format!(
         "{descriptor_identity}|{:?}|{:?}|{:?}|{:?}|{:?}",
@@ -1007,6 +1010,21 @@ pub(crate) async fn probe_stream(
     port: u16,
     db: &sqlx::SqlitePool,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)> {
+    if stream
+        .stream_info
+        .as_ref()
+        .is_some_and(|info| {
+            matches!(
+                &info.descriptor,
+                crate::stream::StreamDescriptor::SlskdGrowing { .. }
+            )
+        })
+    {
+        // A growing audio file cannot be reliably probed by ffprobe yet. The
+        // track conversion supplies its known audio stream and metadata; the
+        // bytes endpoint waits for the file to appear and then streams it.
+        return Ok((api::MediaSourceInfo::from(stream.clone()), stream.clone()));
+    }
     if skip_probe {
         return Ok((api::MediaSourceInfo::from(stream.clone()), stream.clone()));
     }

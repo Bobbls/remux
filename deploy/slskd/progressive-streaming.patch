@@ -1,0 +1,46 @@
+diff --git a/src/slskd/Transfers/API/Controllers/TransfersController.cs b/src/slskd/Transfers/API/Controllers/TransfersController.cs
+index 83eb04e..3fb29f3 100644
+--- a/src/slskd/Transfers/API/Controllers/TransfersController.cs
++++ b/src/slskd/Transfers/API/Controllers/TransfersController.cs
+@@ -502,0 +503,19 @@ namespace slskd.Transfers.API
++                // The batch API is authenticated and is used by trusted local integrations.
++                // Expose the exact paths slskd chose instead of making consumers duplicate
++                // its platform-specific filename sanitization rules.
++                foreach (var transfer in found.Transfers)
++                {
++                    var incompleteDirectory = OptionsSnapshot.Value.Directories.Incomplete;
++                    var sanitizedUsername = FileSafety.SanitizePathSegment(transfer.Username);
++                    var sanitizedFilename = FileSafety.GetFileNameSafely(transfer.Filename, sanitize: true);
++                    var sanitizedRemotePath = FileSafety.GetDirectoryNameSafely(transfer.Filename, sanitize: true) ?? string.Empty;
++                    transfer.IncompleteFilename = FileSafety.CombineSafely(incompleteDirectory, sanitizedUsername, sanitizedRemotePath, sanitizedFilename);
++
++                    if (TransferStateCategories.Successful.Contains(transfer.State))
++                    {
++                        var destination = FileSafety.SanitizePath(found.Options?.Destination ?? string.Empty, replacement: '_');
++                        var destinationDirectory = FileSafety.CombineSafely(OptionsSnapshot.Value.Directories.Downloads, destination);
++                        transfer.LocalFilename = FileSafety.CombineSafely(destinationDirectory, sanitizedFilename);
++                    }
++                }
++
+diff --git a/src/slskd/Transfers/Downloads/DownloadService.cs b/src/slskd/Transfers/Downloads/DownloadService.cs
+index a4d4827..181bea5 100644
+--- a/src/slskd/Transfers/Downloads/DownloadService.cs
++++ b/src/slskd/Transfers/Downloads/DownloadService.cs
+@@ -1385 +1385,3 @@ namespace slskd.Transfers.Downloads
+-                                        Share = System.IO.FileShare.None, // exclusive access for the duration of the download
++                                        // Permit trusted local readers (Remux) to stream the growing file while
++                                        // slskd remains its sole writer. No other writer is permitted.
++                                        Share = System.IO.FileShare.Read,
+diff --git a/src/slskd/Transfers/Types/Transfer.cs b/src/slskd/Transfers/Types/Transfer.cs
+index d33a5ef..088ba80 100644
+--- a/src/slskd/Transfers/Types/Transfer.cs
++++ b/src/slskd/Transfers/Types/Transfer.cs
+@@ -166,0 +167,8 @@ public class Transfer
++    /// <summary>Local path currently receiving this transfer, exposed by the batch API for trusted consumers.</summary>
++    [NotMapped]
++    public string IncompleteFilename { get; set; }
++
++    /// <summary>Completed local path when the transfer has finished.</summary>
++    [NotMapped]
++    public string LocalFilename { get; set; }
++

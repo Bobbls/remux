@@ -233,6 +233,9 @@ pub(crate) fn subtitle_cache_source_id(
             Some(format!("opendal:{addon_id}:{path}"))
         }
         crate::stream::StreamDescriptor::Rtsp { .. } => None,
+        crate::stream::StreamDescriptor::SlskdGrowing { batch_id, .. } => {
+            Some(format!("slskd:{batch_id}"))
+        }
     };
 
     identity

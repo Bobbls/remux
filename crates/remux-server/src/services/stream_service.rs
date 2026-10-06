@@ -1,7 +1,7 @@
 use crate::{
     AppContext, api, db,
     playback::probe::{probe_stream, resolve_stream_root},
-    stream::StreamDescriptor,
+    stream::{StreamDescriptor, StreamInfo},
 };
 use remux_sdks::{
     remux::{MediaStreamType, StreamFilter, VideoRangeType},
@@ -115,6 +115,19 @@ fn upcoming_music_ids(
         .map(|q| q.id)
         .filter(|id| !id.is_nil())
         .collect()
+}
+
+fn track_source_is_servable(info: &StreamInfo, user_id: Option<Uuid>) -> bool {
+    info.access_user_id
+        .is_none_or(|owner| Some(owner) == user_id)
+        && match &info.descriptor {
+            StreamDescriptor::Local(path) => std::fs::File::open(path).is_ok(),
+            // SLSKD's growing descriptor is an authenticated, live acquisition
+            // served by its addon. It must be visible before the complete file
+            // has been verified and published to the local cache.
+            StreamDescriptor::SlskdGrowing { .. } => true,
+            _ => false,
+        }
 }
 
 /// Every candidate source for an item failed to resolve: no provider had it, or
@@ -338,10 +351,14 @@ impl StreamService {
         };
 
         let raw = if is_track {
-            raw.into_iter().filter(|source| source.stream_info.as_ref().is_some_and(|info|
-                info.access_user_id.is_none_or(|owner| Some(owner) == self.user_id)
-                && matches!(&info.descriptor, StreamDescriptor::Local(path) if std::fs::File::open(path).is_ok())
-            )).collect()
+            raw.into_iter()
+                .filter(|source| {
+                    source
+                        .stream_info
+                        .as_ref()
+                        .is_some_and(|info| track_source_is_servable(info, self.user_id))
+                })
+                .collect()
         } else {
             raw
         };
@@ -500,10 +517,12 @@ impl StreamService {
                     .streams(&ctx.db)
                     .await?;
                 if media.kind == db::MediaKind::Track {
-                    sources.retain(|source| source.stream_info.as_ref().is_some_and(|info|
-                        info.access_user_id.is_none_or(|owner| Some(owner) == user_id)
-                        && matches!(&info.descriptor, StreamDescriptor::Local(path) if std::fs::File::open(path).is_ok())
-                    ));
+                    sources.retain(|source| {
+                        source
+                            .stream_info
+                            .as_ref()
+                            .is_some_and(|info| track_source_is_servable(info, user_id))
+                    });
                 }
                 if let Some(sid) = requested_id.filter(|&sid| sid != item_id) {
                     sources
@@ -1155,6 +1174,28 @@ fn media_info_from_probe(
 #[cfg(test)]
 mod prefetch_tests {
     use super::*;
+
+    #[test]
+    fn growing_soulseek_track_is_playable_during_acquisition_and_user_scoped() {
+        let owner = Uuid::new_v4();
+        let info = StreamInfo {
+            access_user_id: Some(owner),
+            descriptor: StreamDescriptor::SlskdGrowing {
+                addon_id: Uuid::new_v4(),
+                batch_id: Uuid::new_v4(),
+                cache_key: Uuid::new_v4(),
+                username: "peer".into(),
+                filename: "song.flac".into(),
+                size: 1024,
+            },
+            ..Default::default()
+        };
+
+        assert!(track_source_is_servable(&info, Some(owner)));
+        assert!(!track_source_is_servable(&info, Some(Uuid::new_v4())));
+        assert!(!track_source_is_servable(&info, None));
+    }
+
     #[test]
     fn lookahead_is_bounded_and_disambiguates_repeated_tracks() {
         let a = Uuid::new_v4();

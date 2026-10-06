@@ -83,6 +83,16 @@ pub enum StreamDescriptor {
         addon_id: Uuid,
         path: String,
     },
+    /// A slskd download being written to disk. The owning addon serves bytes
+    /// as they arrive and continues the download into the permanent cache.
+    SlskdGrowing {
+        addon_id: Uuid,
+        batch_id: Uuid,
+        cache_key: Uuid,
+        username: String,
+        filename: String,
+        size: u64,
+    },
 }
 
 impl Default for StreamDescriptor {
@@ -123,7 +133,7 @@ impl StreamDescriptor {
             Self::Local(path) => path
                 .to_string_lossy()
                 .into_owned(),
-            Self::Torrent { .. } | Self::Opendal { .. } => {
+            Self::Torrent { .. } | Self::Opendal { .. } | Self::SlskdGrowing { .. } => {
                 format!("http://127.0.0.1:{}/stream/{}", port, media_id)
             }
         }
@@ -152,7 +162,9 @@ impl StreamDescriptor {
     /// `AddonKind::serve_stream` instead of `into_source`.
     pub fn addon_id(&self) -> Option<Uuid> {
         match self {
-            Self::Opendal { addon_id, .. } => Some(*addon_id),
+            Self::Opendal { addon_id, .. } | Self::SlskdGrowing { addon_id, .. } => {
+                Some(*addon_id)
+            }
             _ => None,
         }
     }
@@ -187,6 +199,9 @@ impl StreamDescriptor {
             }
             Self::Opendal { .. } => {
                 panic!("Opendal descriptors must be served through their addon")
+            }
+            Self::SlskdGrowing { .. } => {
+                panic!("SlskdGrowing descriptors must be served through their addon")
             }
         }
     }
@@ -325,6 +340,7 @@ impl StreamInfo {
             | StreamDescriptor::Rtsp { .. }
             | StreamDescriptor::Torrent { .. }
             | StreamDescriptor::Opendal { .. } => true,
+            StreamDescriptor::SlskdGrowing { .. } => false,
             StreamDescriptor::Http { .. } => {
                 let mut effective = self.clone();
                 effective.infer_valid_until();

@@ -25,6 +25,12 @@ else
   slskd_git apply --unidiff-zero --check "$root/deploy/slskd/acquisition-concurrency.patch"
   slskd_git apply --unidiff-zero "$root/deploy/slskd/acquisition-concurrency.patch"
 fi
+if slskd_git apply --unidiff-zero --reverse --check "$root/deploy/slskd/progressive-streaming.patch" >/dev/null 2>&1; then
+  echo 'slskd progressive streaming patch already applied'
+else
+  slskd_git apply --unidiff-zero --check "$root/deploy/slskd/progressive-streaming.patch"
+  slskd_git apply --unidiff-zero "$root/deploy/slskd/progressive-streaming.patch"
+fi
 
 # slskd serves its React UI from a separate wwwroot directory. dotnet publish
 # only leaves a .gitkeep there, so build and bundle the matching UI explicitly.

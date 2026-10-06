@@ -18,6 +18,12 @@ struct Proof {
     tracks: Vec<Track>,
     #[serde(default)]
     prefetch_wait_secs: u64,
+    #[serde(default = "default_prefetch_tracks")]
+    prefetch_tracks: usize,
+}
+
+fn default_prefetch_tracks() -> usize {
+    2
 }
 #[derive(Deserialize)]
 struct Track {
@@ -52,6 +58,9 @@ async fn main() -> Result<()> {
             .data_dir
             .clone(),
         music_fallback_stream_addon_timeout_secs: 60,
+        music_prefetch_tracks: proof
+            .prefetch_tracks
+            .min(8),
         disable_dht: true,
         torrent_http_port: None,
         torrent_peer_port: None,

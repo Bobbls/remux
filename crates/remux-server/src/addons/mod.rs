@@ -2969,6 +2969,9 @@ impl AddonService {
             crate::stream::StreamDescriptor::Opendal { addon_id, path } => {
                 Some(format!("opendal:{addon_id}:{path}"))
             }
+            crate::stream::StreamDescriptor::SlskdGrowing { batch_id, .. } => {
+                Some(format!("slskd:{batch_id}"))
+            }
         }
     }
 }

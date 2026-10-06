@@ -113,6 +113,12 @@ async fn qualify_inner(
     ctx: Option<&AppContext>,
 ) -> Result<StreamInfo> {
     info.infer_valid_until();
+    if matches!(&info.descriptor, StreamDescriptor::SlskdGrowing { .. }) {
+        // slskd owns this live partial object. It is streamed directly while
+        // its background transfer completes; only the final object is verified
+        // and published to the permanent music share.
+        return Ok(info);
+    }
     let (url, request_headers) = match &info.descriptor {
         StreamDescriptor::Http {
             url,
