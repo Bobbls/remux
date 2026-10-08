@@ -40,7 +40,15 @@ type FailedCandidateKey = (Uuid, String, String);
 static FAILED_CANDIDATES: LazyLock<
     tokio::sync::Mutex<HashMap<FailedCandidateKey, Instant>>,
 > = LazyLock::new(Default::default);
-const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(2 * 60);
+/// How long a peer that rejected, errored, or stalled stays out of the running.
+/// Short enough that a peer which was merely offline comes back, long enough
+/// that the retry a player makes after a dead stream lands somewhere else.
+const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Readable bytes a racing peer must produce before it is given the client.
+/// Soulseek peers advertise a free slot and then queue, reject, or crawl, so an
+/// offer is not evidence that a transfer will start.
+const RESPONSIVE_BYTES: u64 = 64 * 1024;
 
 /// Ceiling on concurrent Soulseek acquisitions. slskd has its own download slot
 /// limit; this keeps a playlist prefetch from monopolising it.
@@ -171,6 +179,17 @@ impl AddonPreset for SlskdPreset {
                         max: Some(8),
                     },
                 },
+                AddonOption {
+                    id: "stall_timeout_secs".to_string(),
+                    name: "Peer stall timeout (seconds)".to_string(),
+                    description: Some("How long a playing transfer may deliver no new bytes before the peer is abandoned and retired. Lower recovers faster; higher tolerates a peer's upload queue.".to_string()),
+                    required: false,
+                    default: Some(serde_json::Value::from(20)),
+                    kind: AddonOptionType::Number {
+                        min: Some(3),
+                        max: Some(300),
+                    },
+                },
             ],
         }
     }
@@ -242,6 +261,9 @@ impl AddonPreset for SlskdPreset {
                 number(cfg, "hedge_delay_ms", 150).clamp(0, 30_000) as u64,
             ),
             max_peers: number(cfg, "max_peers", 3).clamp(1, 8) as usize,
+            stall_timeout: Duration::from_secs(
+                number(cfg, "stall_timeout_secs", 20).clamp(3, 300) as u64,
+            ),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -339,9 +361,30 @@ struct BatchGuard {
     addon: SlskdAddon,
     id: Uuid,
     username: String,
+    armed: bool,
+}
+impl BatchGuard {
+    fn new(addon: SlskdAddon, id: Uuid, username: String) -> Self {
+        Self {
+            addon,
+            id,
+            username,
+            armed: true,
+        }
+    }
+
+    /// Hand cancellation to someone else. The racing starter holds a guard per
+    /// peer so losers are cancelled on drop; the winner's transfer must survive
+    /// into the background worker, which registers its own guard.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 impl Drop for BatchGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let addon = self
             .addon
             .clone();
@@ -522,9 +565,39 @@ pub struct SlskdAddon {
     acquire_timeout: Duration,
     hedge_delay: Duration,
     max_peers: usize,
+    stall_timeout: Duration,
 }
 
 impl SlskdAddon {
+    /// Retire a peer that can no longer serve this recording.
+    ///
+    /// Marking the candidate failed is not enough on its own: `get_streams`
+    /// answers from [`ACTIVE_ACQUISITIONS`] before it ever consults the failed
+    /// list, so a dead in-flight descriptor has to go too. Otherwise every
+    /// retry for the lifetime of the background worker replays the same stalled
+    /// transfer, which is what turned one bad peer into a track that could
+    /// never be played.
+    async fn retire_candidate(
+        &self,
+        batch_id: Uuid,
+        key: Uuid,
+        username: &str,
+        filename: &str,
+    ) {
+        self.mark_candidate_failed(key, username, filename)
+            .await;
+        let mut active = ACTIVE_ACQUISITIONS
+            .lock()
+            .await;
+        let stale = matches!(
+            active.get(&key).map(|info| &info.descriptor),
+            Some(StreamDescriptor::SlskdGrowing { batch_id: live, .. }) if *live == batch_id
+        );
+        if stale {
+            active.remove(&key);
+        }
+    }
+
     async fn mark_candidate_failed(&self, key: Uuid, username: &str, filename: &str) {
         let now = Instant::now();
         let mut failed = FAILED_CANDIDATES
@@ -811,13 +884,13 @@ impl SlskdAddon {
         media: &db::Media,
     ) -> Result<StreamInfo> {
         let id = Uuid::new_v4();
-        let _cleanup = BatchGuard {
-            addon: self.clone(),
+        let _cleanup = BatchGuard::new(
+            self.clone(),
             id,
-            username: candidate
+            candidate
                 .username
                 .clone(),
-        };
+        );
         let destination = format!("remux-acquire/{id}");
         self.send(
             reqwest::Method::POST,
@@ -910,20 +983,193 @@ impl SlskdAddon {
         }
     }
 
-    async fn start_batch(&self, candidate: &Candidate) -> Result<Uuid> {
+    /// Enqueue one peer. The guard is returned whether or not the enqueue
+    /// succeeded, because slskd may have accepted the batch after the request
+    /// future was dropped, and an unguarded batch leaks a server-side transfer.
+    async fn start_batch(&self, candidate: &Candidate) -> (BatchGuard, Result<Uuid>) {
         let id = Uuid::new_v4();
-        self.send(
-            reqwest::Method::POST,
-            "/transfers/downloads/batches",
-            Some(serde_json::json!({
-                "id": id, "username": candidate.username,
-                "files": [{ "filename": candidate.filename, "size": candidate.size }],
-                "options": { "destination": format!("remux-acquire/{id}") }
-            })),
-        )
-        .await
-        .context("enqueue slskd batch (batch API required)")?;
-        Ok(id)
+        let guard = BatchGuard::new(
+            self.clone(),
+            id,
+            candidate
+                .username
+                .clone(),
+        );
+        let started = self
+            .send(
+                reqwest::Method::POST,
+                "/transfers/downloads/batches",
+                Some(serde_json::json!({
+                    "id": id, "username": candidate.username,
+                    "files": [{ "filename": candidate.filename, "size": candidate.size }],
+                    "options": { "destination": format!("remux-acquire/{id}") }
+                })),
+            )
+            .await
+            .context("enqueue slskd batch (batch API required)")
+            .map(|_| id);
+        (guard, started)
+    }
+
+    /// Start candidates in ranked order, staggered by the hedge delay, and
+    /// return the first peer that is actually writing bytes.
+    ///
+    /// A Soulseek search result proves only that a peer claims to hold the
+    /// file. Committing the client to the top-ranked offer meant a peer that
+    /// queued us behind its own upload list, rejected the request a moment
+    /// later, or trickled at a few KiB/s still became *the* stream: the player
+    /// got a `Content-Length` nothing would ever fill. Racing the top
+    /// candidates and handing over only a demonstrably live transfer is what
+    /// makes a bad peer a sub-second detour instead of a dead track. Losers are
+    /// cancelled when their guards drop.
+    async fn start_responsive_batch(
+        &self,
+        candidates: &[Candidate],
+        key: Uuid,
+        deadline: Instant,
+    ) -> Result<(Uuid, Candidate, BatchGuard)> {
+        struct Attempt {
+            id: Uuid,
+            candidate: Candidate,
+            guard: BatchGuard,
+            bytes: i64,
+        }
+        let mut attempts: Vec<Attempt> = Vec::new();
+        let mut queue = candidates.iter();
+        let mut next_start = Instant::now();
+        let mut last_error = None;
+        loop {
+            while attempts.len() < self.max_peers && Instant::now() >= next_start {
+                let Some(candidate) = queue.next() else { break };
+                let (guard, started) = self
+                    .start_batch(candidate)
+                    .await;
+                match started {
+                    Ok(id) => {
+                        attempts.push(Attempt {
+                            id,
+                            candidate: candidate.clone(),
+                            guard,
+                            bytes: 0,
+                        });
+                        next_start = Instant::now() + self.hedge_delay;
+                    }
+                    Err(error) => {
+                        self.mark_candidate_failed(
+                            key,
+                            &candidate.username,
+                            &candidate.filename,
+                        )
+                        .await;
+                        last_error = Some(error);
+                    }
+                }
+            }
+
+            let mut winner = None;
+            let mut refused = None;
+            for index in 0..attempts.len() {
+                let id = attempts[index].id;
+                let filename = attempts[index]
+                    .candidate
+                    .filename
+                    .clone();
+                // A tiny file may complete before it ever reaches the
+                // responsive-byte floor, so never demand more than its size.
+                let target = RESPONSIVE_BYTES
+                    .min(
+                        attempts[index]
+                            .candidate
+                            .size
+                            .max(0) as u64,
+                    )
+                    .max(1);
+                let Ok(batch) = self
+                    .get::<Batch>(&format!("/transfers/downloads/batches/{id}"))
+                    .await
+                else {
+                    continue;
+                };
+                let Some(transfer) = batch
+                    .transfers
+                    .iter()
+                    .find(|item| item.filename == filename)
+                else {
+                    continue;
+                };
+                if transfer.failed() {
+                    refused = Some((
+                        index,
+                        transfer
+                            .state
+                            .clone(),
+                    ));
+                    break;
+                }
+                if transfer.succeeded() || readable_len(transfer).await >= target {
+                    winner = Some(index);
+                    break;
+                }
+                attempts[index].bytes = transfer.bytes_transferred;
+            }
+
+            if let Some(index) = winner {
+                let attempt = attempts.remove(index);
+                return Ok((attempt.id, attempt.candidate, attempt.guard));
+            }
+            if let Some((index, state)) = refused {
+                let attempt = attempts.remove(index);
+                warn!(
+                    peer = %attempt.candidate.username,
+                    %state,
+                    "Soulseek peer refused the transfer; racing the next candidate"
+                );
+                self.mark_candidate_failed(
+                    key,
+                    &attempt
+                        .candidate
+                        .username,
+                    &attempt
+                        .candidate
+                        .filename,
+                )
+                .await;
+                // Backfill on the next pass rather than waiting out the hedge
+                // delay; the exhaustion and deadline checks below still run.
+                next_start = Instant::now();
+            }
+            if attempts.is_empty()
+                && queue
+                    .clone()
+                    .next()
+                    .is_none()
+            {
+                return Err(last_error.unwrap_or_else(|| {
+                    anyhow!("every Soulseek peer refused this recording")
+                }));
+            }
+            if Instant::now() >= deadline {
+                // Out of budget. A peer that has at least moved some bytes is
+                // worth handing over; one that has moved none is not, and
+                // answering with no stream lets the resolver try elsewhere.
+                let best = attempts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, attempt)| attempt.bytes > 0)
+                    .max_by_key(|(_, attempt)| attempt.bytes)
+                    .map(|(index, _)| index);
+                return match best {
+                    Some(index) => {
+                        let attempt = attempts.remove(index);
+                        Ok((attempt.id, attempt.candidate, attempt.guard))
+                    }
+                    None => Err(anyhow!(
+                        "no Soulseek peer started delivering within the acquisition budget"
+                    )),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn finish_started_batch(
@@ -933,13 +1179,13 @@ impl SlskdAddon {
         media: db::Media,
         key: Uuid,
     ) -> Result<StreamInfo> {
-        let _cleanup = BatchGuard {
-            addon: self.clone(),
+        let _cleanup = BatchGuard::new(
+            self.clone(),
             id,
-            username: candidate
+            candidate
                 .username
                 .clone(),
-        };
+        );
         let directory = self
             .download_dir
             .join(format!("remux-acquire/{id}"));
@@ -1046,13 +1292,32 @@ impl SlskdAddon {
         let length = end
             .saturating_sub(start)
             .saturating_add(1);
-        let addon = self.clone();
-        let batch_id = *batch_id;
-        let cache_key = *cache_key;
-        let _username = username.clone();
         let filename = filename.clone();
         let content_type = crate::stream::mime_from_path(Path::new(&filename));
-        let expected_size = *size;
+        let mut reader = GrowingReader::new(
+            self.clone(),
+            *batch_id,
+            *cache_key,
+            username.clone(),
+            filename,
+            *size,
+            start,
+        );
+        // Read the head of the requested range *before* answering. A queued,
+        // crawling, or seek-past-the-write-head peer used to be answered with a
+        // 200/206 and a `Content-Length` the body could never fill: the player
+        // sat on an open connection until it gave up, which is what a listener
+        // sees as a track that errors or skips. Failing here instead retires
+        // the peer and lets the client's retry land on a different one.
+        let primed = if length == 0 {
+            bytes::Bytes::new()
+        } else {
+            reader
+                .next(length)
+                .await
+                .context("prime Soulseek stream")?
+                .unwrap_or_default()
+        };
         let body_stream: std::pin::Pin<
             Box<
                 dyn futures_util::Stream<
@@ -1060,58 +1325,14 @@ impl SlskdAddon {
                     > + Send,
             >,
         > = Box::pin(async_stream::try_stream! {
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
-            let mut cursor = start;
-            let mut remaining = length;
-            let mut opened_path: Option<PathBuf> = None;
-            let mut file: Option<tokio::fs::File> = None;
-            let mut transfer_state: Option<Transfer> = None;
-            let mut last_status = Instant::now() - Duration::from_secs(1);
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut remaining = length - primed.len() as u64;
+            if !primed.is_empty() {
+                yield primed;
+            }
             while remaining > 0 {
-                if transfer_state.is_none() || file.is_none() || last_status.elapsed() >= Duration::from_millis(250) {
-                    let batch: Batch = addon.get(&format!("/transfers/downloads/batches/{batch_id}")).await.map_err(std::io::Error::other)?;
-                    transfer_state = Some(batch.transfers.iter().find(|item| item.filename == filename)
-                        .cloned()
-                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "slskd transfer disappeared"))?);
-                    last_status = Instant::now();
-                }
-                let transfer = transfer_state.as_ref().unwrap();
-                if transfer.failed() {
-                    addon.mark_candidate_failed(cache_key, &_username, &filename).await;
-                    Err(std::io::Error::other(format!("Soulseek transfer failed: {}", transfer.state)))?;
-                }
-                let path = transfer.incomplete_filename.as_ref().filter(|p| p.exists())
-                    .or_else(|| transfer.local_filename.as_ref().filter(|p| p.exists())).cloned()
-                    ;
-                let path = match path {
-                    Some(path) => Some(path),
-                    None => addon.cached(cache_key).await.and_then(|info| match info.descriptor {
-                        StreamDescriptor::Local(path) => Some(path),
-                        _ => None,
-                    }),
-                };
-                if let Some(path) = path {
-                    if opened_path.as_ref() != Some(&path) {
-                        file = Some(tokio::fs::File::open(&path).await?);
-                        file.as_mut().unwrap().seek(std::io::SeekFrom::Start(cursor)).await?;
-                        opened_path = Some(path);
-                    }
-                    let current = file.as_mut().unwrap();
-                    let available = current.metadata().await?.len().saturating_sub(cursor);
-                    if available > 0 {
-                        let count = (available.min(remaining).min(buffer.len() as u64)) as usize;
-                        let read = current.read(&mut buffer[..count]).await?;
-                        if read > 0 {
-                            cursor += read as u64;
-                            remaining -= read as u64;
-                            yield bytes::Bytes::copy_from_slice(&buffer[..read]);
-                            continue;
-                        }
-                    }
-                }
-                if transfer.succeeded() && cursor >= expected_size { break; }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                let Some(chunk) = reader.next(remaining).await? else { break };
+                remaining -= chunk.len() as u64;
+                yield chunk;
             }
         });
         let body = Body::from_stream(body_stream);
@@ -1200,19 +1421,18 @@ impl SlskdAddon {
         let StreamDescriptor::Local(ref path) = info.descriptor else {
             return None;
         };
-        let expected = if self
-            .shared_music_dirs
-            .is_empty()
-        {
-            *path
-                == self
-                    .cache_dir
-                    .join(format!("{key}.audio"))
-        } else {
-            self.shared_music_dirs
+        // Either location is legitimate. Accepting only the shared roots once
+        // `shared_music_dir` was configured silently orphaned every recording
+        // acquired before it: the manifests were still there, `cached` rejected
+        // them, and the tracks went back to being re-downloaded on every play.
+        let expected = *path
+            == self
+                .cache_dir
+                .join(format!("{key}.audio"))
+            || self
+                .shared_music_dirs
                 .iter()
-                .any(|root| path.starts_with(root))
-        };
+                .any(|root| path.starts_with(root));
         if !expected {
             return None;
         }
@@ -1317,8 +1537,16 @@ impl SlskdAddon {
         #[cfg(unix)]
         if shared {
             use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
-                .await?;
+            // The bytes are already in place; a mode we could not set is not
+            // worth discarding a verified recording over.
+            if let Err(error) = tokio::fs::set_permissions(
+                &path,
+                std::fs::Permissions::from_mode(0o640),
+            )
+            .await
+            {
+                debug!(%error, path = %path.display(), "could not set shared audio file mode");
+            }
         }
         let _ = tokio::fs::remove_file(source).await;
         if let Some(parent) = source.parent() {
@@ -1423,6 +1651,267 @@ impl SlskdAddon {
     }
 }
 
+/// Bytes a reader can see on disk right now, following slskd's incomplete file
+/// and then the completed one. `bytesTransferred` is slskd's own counter and can
+/// run ahead of what has been flushed, so progress is judged by the file.
+async fn readable_len(transfer: &Transfer) -> u64 {
+    for candidate in [
+        transfer
+            .incomplete_filename
+            .as_ref(),
+        transfer
+            .local_filename
+            .as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(metadata) = tokio::fs::metadata(candidate).await {
+            if metadata.is_file() {
+                return metadata.len();
+            }
+        }
+    }
+    0
+}
+
+/// Sequential reader over a slskd transfer that is still being written.
+///
+/// It polls batch state, follows the incomplete file through completion and
+/// publication, and — unlike the loop it replaces — refuses to wait forever. A
+/// peer that stops delivering for `stall_timeout` is retired, so the error
+/// reaches the client while the candidate is still fresh enough to be excluded
+/// from the retry.
+struct GrowingReader {
+    addon: SlskdAddon,
+    batch_id: Uuid,
+    cache_key: Uuid,
+    username: String,
+    filename: String,
+    expected_size: u64,
+    cursor: u64,
+    file: Option<tokio::fs::File>,
+    opened_path: Option<PathBuf>,
+    transfer: Option<Transfer>,
+    last_status: Instant,
+    last_progress: Instant,
+    last_bytes: i64,
+}
+
+impl GrowingReader {
+    fn new(
+        addon: SlskdAddon,
+        batch_id: Uuid,
+        cache_key: Uuid,
+        username: String,
+        filename: String,
+        expected_size: u64,
+        start: u64,
+    ) -> Self {
+        Self {
+            addon,
+            batch_id,
+            cache_key,
+            username,
+            filename,
+            expected_size,
+            cursor: start,
+            file: None,
+            opened_path: None,
+            transfer: None,
+            last_status: Instant::now() - Duration::from_secs(1),
+            last_progress: Instant::now(),
+            last_bytes: 0,
+        }
+    }
+
+    async fn refresh(&mut self) -> std::io::Result<()> {
+        let batch: Batch = self
+            .addon
+            .get(&format!(
+                "/transfers/downloads/batches/{}",
+                self.batch_id
+            ))
+            .await
+            .map_err(std::io::Error::other)?;
+        let transfer = batch
+            .transfers
+            .into_iter()
+            .find(|item| item.filename == self.filename)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "slskd transfer disappeared",
+                )
+            })?;
+        if transfer.bytes_transferred > self.last_bytes {
+            self.last_bytes = transfer.bytes_transferred;
+            self.last_progress = Instant::now();
+        }
+        self.transfer = Some(transfer);
+        self.last_status = Instant::now();
+        Ok(())
+    }
+
+    async fn source(&self) -> Option<PathBuf> {
+        let transfer = self
+            .transfer
+            .as_ref()?;
+        let live = transfer
+            .incomplete_filename
+            .as_ref()
+            .filter(|path| path.exists())
+            .or_else(|| {
+                transfer
+                    .local_filename
+                    .as_ref()
+                    .filter(|path| path.exists())
+            });
+        if let Some(path) = live {
+            return Some(path.clone());
+        }
+        // Publication moves the verified file out of slskd's download
+        // directory; keep reading it from its permanent home.
+        match self
+            .addon
+            .cached(self.cache_key)
+            .await?
+            .descriptor
+        {
+            StreamDescriptor::Local(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    async fn retire(&self, reason: String) -> std::io::Error {
+        self.addon
+            .retire_candidate(
+                self.batch_id,
+                self.cache_key,
+                &self.username,
+                &self.filename,
+            )
+            .await;
+        warn!(peer = %self.username, %reason, "Soulseek peer retired mid-stream");
+        std::io::Error::other(reason)
+    }
+
+    /// The next chunk of at most `limit` bytes, or `None` once the transfer has
+    /// completed and delivered everything it advertised.
+    async fn next(&mut self, limit: u64) -> std::io::Result<Option<bytes::Bytes>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut buffer = vec![0u8; limit.min(64 * 1024) as usize];
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        loop {
+            if self
+                .transfer
+                .is_none()
+                || self
+                    .last_status
+                    .elapsed()
+                    >= Duration::from_millis(250)
+            {
+                self.refresh()
+                    .await?;
+            }
+            let transfer = self
+                .transfer
+                .as_ref()
+                .expect("refreshed above");
+            if transfer.failed() {
+                let state = transfer
+                    .state
+                    .clone();
+                return Err(self
+                    .retire(format!("Soulseek transfer failed: {state}"))
+                    .await);
+            }
+            let succeeded = transfer.succeeded();
+            match self
+                .source()
+                .await
+            {
+                Some(path) => {
+                    if self
+                        .opened_path
+                        .as_ref()
+                        != Some(&path)
+                    {
+                        let mut handle = tokio::fs::File::open(&path).await?;
+                        handle
+                            .seek(std::io::SeekFrom::Start(self.cursor))
+                            .await?;
+                        self.file = Some(handle);
+                        self.opened_path = Some(path);
+                    }
+                    let file = self
+                        .file
+                        .as_mut()
+                        .expect("opened above");
+                    let available = file
+                        .metadata()
+                        .await?
+                        .len()
+                        .saturating_sub(self.cursor);
+                    if available > 0 {
+                        let count = available.min(buffer.len() as u64) as usize;
+                        let read = file
+                            .read(&mut buffer[..count])
+                            .await?;
+                        if read > 0 {
+                            self.cursor += read as u64;
+                            self.last_progress = Instant::now();
+                            return Ok(Some(bytes::Bytes::copy_from_slice(
+                                &buffer[..read],
+                            )));
+                        }
+                    }
+                    if succeeded {
+                        if self.cursor >= self.expected_size {
+                            return Ok(None);
+                        }
+                        // A completed transfer that stops short of the size the
+                        // peer advertised can never fill the response we
+                        // already promised. Waiting out the stall timeout would
+                        // only delay the inevitable.
+                        return Err(self
+                            .retire(
+                                "Soulseek file ended before its advertised size"
+                                    .to_string(),
+                            )
+                            .await);
+                    }
+                }
+                None if succeeded => {
+                    return Err(self
+                        .retire(
+                            "Soulseek file disappeared after completion".to_string(),
+                        )
+                        .await);
+                }
+                None => {}
+            }
+            if self
+                .last_progress
+                .elapsed()
+                >= self
+                    .addon
+                    .stall_timeout
+            {
+                let stall = self
+                    .addon
+                    .stall_timeout;
+                return Err(self
+                    .retire(format!("Soulseek peer delivered nothing for {stall:?}"))
+                    .await);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
 async fn ensure_shared_artist_dir(root: &Path, artist: &str) -> Result<PathBuf> {
     tokio::fs::create_dir_all(root).await?;
     let path = root.join(artist);
@@ -1431,17 +1920,57 @@ async fn ensure_shared_artist_dir(root: &Path, artist: &str) -> Result<PathBuf> 
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                tokio::fs::set_permissions(
-                    &path,
-                    std::fs::Permissions::from_mode(0o2770),
-                )
-                .await?;
+                let current = tokio::fs::metadata(&path)
+                    .await
+                    .map(|metadata| {
+                        metadata
+                            .permissions()
+                            .mode()
+                            & 0o7777
+                    })
+                    .unwrap_or(0);
+                if let Some(desired) = widened_dir_mode(current) {
+                    for mode in [desired, desired & 0o0777] {
+                        match tokio::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(mode),
+                        )
+                        .await
+                        {
+                            Ok(()) => break,
+                            Err(error) => debug!(
+                                %error,
+                                path = %path.display(),
+                                mode = format!("{mode:o}"),
+                                "could not widen shared artist directory mode"
+                            ),
+                        }
+                    }
+                }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error).context("create shared artist directory"),
     }
     Ok(path)
+}
+
+/// The mode to chmod a freshly created share subdirectory to, or `None` when it
+/// already grants group access and must be left alone.
+///
+/// What matters is group access: slskd and the local music scanners read these
+/// files through the shared group. A share root is normally set-group-ID, so a
+/// fresh child inherits both the group and `rwx` and needs no chmod at all.
+///
+/// Asking for the set-group-ID bit when it was already there was a real outage.
+/// `RestrictSUIDSGID=yes`, which the production unit sets, makes any chmod
+/// carrying `S_ISGID` fail with `EPERM`; the destination was then discarded as
+/// unwritable, so *every* acquisition failed to publish and every play
+/// re-downloaded the track from Soulseek. Hence: no chmod when none is needed,
+/// a set-group-ID-free retry when one is, and a failure that is only logged.
+#[cfg(unix)]
+fn widened_dir_mode(current: u32) -> Option<u32> {
+    (current & 0o770 != 0o770).then_some((current & 0o7000) | 0o770)
 }
 
 fn safe_path_component(value: &str) -> String {
@@ -1709,24 +2238,24 @@ impl StreamAddon for SlskdAddon {
             if candidates.is_empty() {
                 return Ok(vec![]);
             }
-            let mut selected = None;
+            // Ranked order, with recently failed peers demoted rather than
+            // dropped: if every offer has failed lately, a retry is still
+            // better than reporting the recording unavailable.
+            let mut ranked = Vec::with_capacity(candidates.len());
+            let mut demoted = Vec::new();
             for option in &candidates {
-                if !self.candidate_is_failed(key, option).await {
-                    selected = Some(option.clone());
-                    break;
+                if self.candidate_is_failed(key, option).await {
+                    demoted.push(option.clone());
+                } else {
+                    ranked.push(option.clone());
                 }
             }
-            let candidate = selected
-                .or_else(|| candidates.first().cloned())
-                .context("no Soulseek candidates found")?;
-            let batch_id = match self.start_batch(&candidate).await {
-                Ok(batch_id) => batch_id,
-                Err(error) => {
-                    self.mark_candidate_failed(key, &candidate.username, &candidate.filename)
-                        .await;
-                    return Err(error);
-                }
-            };
+            ranked.extend(demoted);
+            let (batch_id, candidate, mut guard) = self
+                .start_responsive_batch(&ranked, key, deadline)
+                .await?;
+            // The background worker registers its own guard from here.
+            guard.disarm();
             let codec = match candidate.extension.as_str() {
                 "mp3" => "mp3",
                 "flac" => "flac",
@@ -1846,6 +2375,7 @@ mod tests {
             acquire_timeout: Duration::from_secs(40),
             hedge_delay: Duration::from_millis(2500),
             max_peers: 3,
+            stall_timeout: Duration::from_secs(20),
         }
     }
 
@@ -1853,6 +2383,209 @@ mod tests {
     fn shared_path_components_cannot_escape_the_share_root() {
         assert_eq!(safe_path_component("../Panic!\\Album"), "_Panic!_Album");
         assert_eq!(safe_path_component("  .  "), "Unknown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_setgid_mode_is_never_chmodded_again() {
+        // The production share roots are 2770, so every child inherits 2770.
+        // Re-requesting it is refused under `RestrictSUIDSGID=yes`, which used
+        // to discard the destination and stop acquisitions from ever being
+        // published.
+        assert_eq!(widened_dir_mode(0o2770), None);
+        assert_eq!(widened_dir_mode(0o0770), None);
+        // A child that really is missing group access keeps whatever high bits
+        // it inherited, and the caller retries without them if that is refused.
+        assert_eq!(widened_dir_mode(0o2755), Some(0o2770));
+        assert_eq!(widened_dir_mode(0o0700), Some(0o0770));
+    }
+
+    #[tokio::test]
+    async fn a_cached_recording_survives_configuring_a_shared_music_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut addon = addon();
+        addon.cache_dir = root
+            .path()
+            .join("private");
+        tokio::fs::create_dir_all(&addon.cache_dir)
+            .await
+            .unwrap();
+        let key = Uuid::new_v4();
+        let audio = addon
+            .cache_dir
+            .join(format!("{key}.audio"));
+        tokio::fs::write(&audio, b"audio bytes")
+            .await
+            .unwrap();
+        let info = StreamInfo {
+            descriptor: StreamDescriptor::Local(audio),
+            size: Some(11),
+            probe_data: Some(Default::default()),
+            ..Default::default()
+        };
+        tokio::fs::write(
+            addon
+                .cache_dir
+                .join(format!("{key}.json")),
+            serde_json::to_vec(&info).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            addon
+                .cached(key)
+                .await
+                .is_some()
+        );
+        // Turning on sharing must not orphan everything acquired before it.
+        addon.shared_music_dirs = vec![
+            root.path()
+                .join("shared"),
+        ];
+        assert!(
+            addon
+                .cached(key)
+                .await
+                .is_some(),
+            "a manifest in the private cache directory is still a valid source"
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_peers_hands_over_the_one_that_is_actually_sending() {
+        let root = tempfile::tempdir().unwrap();
+        let (addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        let size = state
+            .audio
+            .len();
+        let (_, candidate, mut guard) = addon
+            .start_responsive_batch(
+                &[fixture_candidate("stalled", size), fixture_candidate("good", size)],
+                Uuid::new_v4(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        guard.disarm();
+        assert_eq!(candidate.username, "good");
+        // Both peers were tried, and the queued one was cancelled rather than
+        // handed to the client.
+        assert_eq!(
+            state
+                .enqueues
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_sends_is_refused_rather_than_raced_forever() {
+        let root = tempfile::tempdir().unwrap();
+        let (addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        let result = addon
+            .start_responsive_batch(
+                &[fixture_candidate(
+                    "stalled",
+                    state
+                        .audio
+                        .len(),
+                )],
+                Uuid::new_v4(),
+                Instant::now() + Duration::from_millis(300),
+            )
+            .await;
+        // No stream at all lets the resolver try another provider; a descriptor
+        // pointing at a queued peer would only strand the player.
+        assert!(
+            result.is_err(),
+            "a peer that delivered nothing must not become the stream"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_peer_is_retired_instead_of_hanging_the_response() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        addon.stall_timeout = Duration::from_millis(200);
+        let batch_id = Uuid::new_v4();
+        let cache_key = Uuid::new_v4();
+        let filename = "artist\\album\\test.flac";
+        state
+            .batches
+            .lock()
+            .await
+            .insert(
+                batch_id.to_string(),
+                serde_json::json!({
+                    "transfers": [{
+                        "id": Uuid::new_v4().to_string(),
+                        "filename": filename,
+                        "state": "InProgress",
+                        "bytesTransferred": 0
+                    }]
+                }),
+            );
+        let descriptor = StreamDescriptor::SlskdGrowing {
+            addon_id: addon.addon_id,
+            batch_id,
+            cache_key,
+            username: "stalled".into(),
+            filename: filename.into(),
+            size: 4096,
+        };
+        ACTIVE_ACQUISITIONS
+            .lock()
+            .await
+            .insert(cache_key, StreamInfo {
+                descriptor: descriptor.clone(),
+                ..Default::default()
+            });
+
+        let started = Instant::now();
+        let result = addon
+            .serve_growing(&descriptor, &http::HeaderMap::new())
+            .await;
+
+        assert!(
+            result.is_err(),
+            "the response must fail instead of promising bytes that never come"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a stalled peer must not hold the request open"
+        );
+        assert!(
+            addon
+                .candidate_is_failed(
+                    cache_key,
+                    &fixture_candidate("stalled", 4096)
+                )
+                .await,
+            "the dead peer is excluded from the retry"
+        );
+        assert!(
+            !ACTIVE_ACQUISITIONS
+                .lock()
+                .await
+                .contains_key(&cache_key),
+            "and the retry must not be answered with the same dead descriptor"
+        );
+        server.abort();
     }
 
     #[cfg(unix)]

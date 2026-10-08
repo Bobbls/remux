@@ -2,9 +2,22 @@
 
 The `slskd` addon acquires missing tracks through slskd's batch API. Each candidate
 gets a unique `remux-acquire/<UUID>` destination, so racing peers cannot overwrite
-each other. As soon as a peer is selected, Remux gives the client a range-capable
-stream of slskd's growing partial file while a background worker finishes the
-transfer. The completed file is checked against its advertised byte count,
+each other. Remux starts the top-ranked peers together, staggered by the hedge
+delay, and hands the client only a peer that is *demonstrably* sending: either the
+transfer has completed or 64 KiB are readable on disk. A peer that rejects or errors
+is retired and the next candidate starts in its place. The losing peers are
+cancelled. If no peer delivers a byte inside the acquisition budget, the addon
+reports no stream so the resolver can try another provider, rather than handing over
+a descriptor the player can never read.
+
+The winner is served as a range-capable stream of slskd's growing partial file
+while a background worker finishes the transfer. The first chunk of the requested
+range is read **before** the response headers are sent, so a client never receives
+a `Content-Length` that will not be filled. While streaming, a peer that delivers
+no new bytes for `stall_timeout_secs` is abandoned: the response fails, the peer is
+excluded from retries for thirty minutes, and the in-flight descriptor is dropped so
+the client's retry resolves onto a different peer. The completed file is checked
+against its advertised byte count,
 decoded, and checked for duration before Remux publishes it and its private probe
 manifest. By default, audio is stored under `<data_dir>/music/slskd/`. Set
 `shared_music_dir` to one or more comma-separated directories inside slskd shares
@@ -36,6 +49,16 @@ Add **Soulseek (slskd)** in the Remux dashboard. Configure:
 - `acquire_timeout_secs`: total acquisition budget, default 40 seconds.
 - `hedge_delay_ms`: delay before additional candidates start, default 150 ms.
 - `max_peers`: maximum concurrent candidates per track, default 3.
+- `stall_timeout_secs`: how long a playing transfer may deliver no new bytes
+  before the peer is abandoned and retired, default 20.
+
+`shared_music_dir` entries must be writable by the Remux service account, which is
+not necessarily the account that owns the parent library. Remux creates an artist
+directory per recording and relies on the share root's group and set-group-ID bit
+rather than setting a mode itself: the production unit sets
+`RestrictSUIDSGID=yes`, under which any `chmod` carrying `S_ISGID` fails with
+`EPERM`. A mode it cannot set is logged and ignored; writability is decided by an
+actual write probe, not by permission bits.
 
 Remux tries local music providers first. Its global
 `music_fallback_stream_addon_timeout_secs` also bounds acquisition; set it to 60
@@ -47,8 +70,14 @@ repeated reports are deduplicated for 60 seconds. Clients omitting their queue
 cannot benefit from lookahead. A search collects up to 32 offers for at most 750 ms,
 then retries title-only if the artist-plus-title search returns no acceptable copy.
 The initial stream no longer waits for the complete file or its decode check;
-it begins as soon as peer discovery selects a source and slskd starts writing.
-Peer discovery and the first Soulseek response still determine cold-start latency.
+it begins as soon as a raced peer starts writing. Peer discovery and the first
+Soulseek response still determine cold-start latency, and the responsive-peer race
+means a dead first choice costs a hedge delay rather than the whole track.
+
+Persisting an acquisition is what keeps that cost one-off. A publish failure makes
+every subsequent play re-download the recording, so treat
+`Soulseek progressive acquisition failed` in the log as a reliability bug and not
+as a cosmetic warning.
 To target subsecond starts throughout a queue, retain and prefetch the queued
 tracks before they are played.
 
