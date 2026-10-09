@@ -60,6 +60,16 @@ music cache. Provision disk space accordingly. `music_cache_entry_bytes` limits
 each acquisition. The configured completed-download directory is staging space;
 do not index its `remux-acquire` subdirectory with another music provider.
 
+Remux creates each `remux-acquire/<UUID>` directory itself so that it owns the
+staging space and can delete the download once it has been published. That needs
+`<download_dir>/remux-acquire` to be writable by the Remux account — in practice
+group-owned and set-group-ID, e.g. `chgrp <shared-group> remux-acquire && chmod
+2775 remux-acquire`, with slskd a member of that group so it can still write the
+transfer. If Remux cannot create the directory it says so in the log and slskd
+creates it instead; everything still plays, but each staged copy is left behind,
+which is an unbounded disk leak. `could not remove the Soulseek staging
+directory` in the log means exactly that.
+
 ## Setup
 
 Add **Soulseek (slskd)** in the Remux dashboard. Configure:

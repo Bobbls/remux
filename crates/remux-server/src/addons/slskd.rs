@@ -440,12 +440,21 @@ impl Drop for BatchGuard {
                     }
                 }
             }
-            let _ = tokio::fs::remove_dir_all(
-                addon
-                    .download_dir
-                    .join(format!("remux-acquire/{id}")),
-            )
-            .await;
+            let staging = addon
+                .download_dir
+                .join(format!("remux-acquire/{id}"));
+            // Never silent: a cleanup that cannot run leaks a full-size copy of
+            // every recording, and a leak nobody is told about grows until the
+            // disk does.
+            if let Err(error) = tokio::fs::remove_dir_all(&staging).await
+                && staging.exists()
+            {
+                warn!(
+                    %error,
+                    path = %staging.display(),
+                    "could not remove the Soulseek staging directory"
+                );
+            }
         });
     }
 }
@@ -981,6 +990,9 @@ impl SlskdAddon {
                 .username
                 .clone(),
         );
+        let directory = self
+            .ensure_staging_dir(id)
+            .await;
         let destination = format!("remux-acquire/{id}");
         self.send(
             reqwest::Method::POST,
@@ -993,9 +1005,6 @@ impl SlskdAddon {
         )
         .await
         .context("enqueue slskd batch (batch API required)")?;
-        let directory = self
-            .download_dir
-            .join(destination);
         loop {
             let batch: Batch = self
                 .get(&format!("/transfers/downloads/batches/{id}"))
@@ -1073,11 +1082,39 @@ impl SlskdAddon {
         }
     }
 
+    /// Create this batch's staging directory before slskd does, so that Remux
+    /// owns it and can clean it up afterwards.
+    ///
+    /// slskd creates a missing destination itself, as its own user and with its
+    /// own umask — `slskd:slskd drwxr-xr-x`. Remux could read the download but
+    /// never unlink it, and both cleanup paths ignored their errors, so *every*
+    /// acquisition left a full-size copy of the recording in staging forever.
+    /// Owning the directory makes the unlink possible regardless of who owns the
+    /// file inside it. The share root must be group-writable by the Remux
+    /// account for this to work; if it is not, say so once and carry on, because
+    /// slskd will still create the directory and the download still plays.
+    async fn ensure_staging_dir(&self, id: Uuid) -> PathBuf {
+        let path = self
+            .download_dir
+            .join(format!("remux-acquire/{id}"));
+        if let Err(error) = tokio::fs::create_dir_all(&path).await {
+            warn!(
+                %error,
+                path = %path.display(),
+                "cannot create the Soulseek staging directory; slskd will own it \
+                 and its downloads cannot be cleaned up afterwards"
+            );
+        }
+        path
+    }
+
     /// Enqueue one peer. The guard is returned whether or not the enqueue
     /// succeeded, because slskd may have accepted the batch after the request
     /// future was dropped, and an unguarded batch leaks a server-side transfer.
     async fn start_batch(&self, candidate: &Candidate) -> (BatchGuard, Result<Uuid>) {
         let id = Uuid::new_v4();
+        self.ensure_staging_dir(id)
+            .await;
         let guard = BatchGuard::new(
             self.clone(),
             id,
@@ -1663,7 +1700,15 @@ impl SlskdAddon {
                     .join(format!("{key}.json")),
             )
             .map_err(|e| e.error)?;
-        let _ = tokio::fs::remove_file(&source).await;
+        if let Err(error) = tokio::fs::remove_file(&source).await
+            && source.exists()
+        {
+            warn!(
+                %error,
+                path = %source.display(),
+                "could not remove the staged Soulseek download after publishing"
+            );
+        }
         if let Some(parent) = source.parent() {
             let _ = tokio::fs::remove_dir(parent).await;
         }
@@ -3831,6 +3876,74 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn publishing_leaves_no_staged_copy_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let (addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        let media = db::Media {
+            id: Uuid::new_v4(),
+            title: "test".into(),
+            runtime: Some(1),
+            ..Default::default()
+        };
+        addon
+            .acquire(
+                vec![fixture_candidate(
+                    "good",
+                    state
+                        .audio
+                        .len(),
+                )],
+                &media,
+            )
+            .await
+            .unwrap();
+
+        // Staging holds a full-size copy of every recording. Leaving it behind
+        // is an unbounded disk leak, and it used to be unbounded *silently*
+        // because slskd owned the directory and both cleanup paths discarded
+        // their errors.
+        let staged: Vec<_> = walk_files(
+            &root
+                .path()
+                .join("remux-acquire"),
+        )
+        .await;
+        assert!(
+            staged.is_empty(),
+            "staged downloads survived publication: {staged:?}"
+        );
+        server.abort();
+    }
+
+    async fn walk_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut queue = vec![root.to_owned()];
+        while let Some(directory) = queue.pop() {
+            let Ok(mut entries) = tokio::fs::read_dir(&directory).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries
+                .next_entry()
+                .await
+            {
+                match entry
+                    .file_type()
+                    .await
+                {
+                    Ok(kind) if kind.is_dir() => queue.push(entry.path()),
+                    Ok(_) => found.push(entry.path()),
+                    Err(_) => {}
+                }
+            }
+        }
+        found
     }
 
     #[tokio::test]
