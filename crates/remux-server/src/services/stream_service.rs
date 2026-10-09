@@ -1187,6 +1187,7 @@ mod prefetch_tests {
                 username: "peer".into(),
                 filename: "song.flac".into(),
                 size: 1024,
+                required_rate: 0,
             },
             ..Default::default()
         };

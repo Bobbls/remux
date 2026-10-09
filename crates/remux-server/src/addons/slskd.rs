@@ -50,6 +50,31 @@ const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
 /// offer is not evidence that a transfer will start.
 const RESPONSIVE_BYTES: u64 = 64 * 1024;
 
+/// Read size for a growing transfer, and the reader's reusable buffer size.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Grace before a transfer's average throughput is held against it. Long enough
+/// that a peer's slow handshake and slskd's first flush are not mistaken for a
+/// peer that cannot keep up with playback.
+const RATE_GRACE: Duration = Duration::from_secs(10);
+
+/// Fraction of a recording's real-time bitrate a peer must sustain. Clients
+/// buffer ahead, so a transfer only has to stay in the same order of magnitude;
+/// what this catches is the peer trickling at a few KiB/s.
+const RATE_FLOOR: f64 = 0.5;
+
+/// Half-life of a remembered peer outcome. A peer that was broken a fortnight
+/// ago is close to unknown again, so a bad night never bans anyone for good.
+const PEER_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
+
+/// Peers remembered on disk. Bounded so the book cannot grow without limit;
+/// the least recently seen are forgotten first.
+const PEER_BOOK_CAPACITY: usize = 4096;
+
+/// Peer reputation per addon, loaded from `<cache_dir>/peers.json` on first use.
+static PEER_BOOKS: LazyLock<tokio::sync::Mutex<HashMap<Uuid, PeerBook>>> =
+    LazyLock::new(Default::default);
+
 /// Ceiling on concurrent Soulseek acquisitions. slskd has its own download slot
 /// limit; this keeps a playlist prefetch from monopolising it.
 static ACQUIRE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
@@ -598,6 +623,71 @@ impl SlskdAddon {
         }
     }
 
+    /// Remember how a peer behaved, and schedule the book to be written back.
+    ///
+    /// Writes are coalesced: a track can produce several outcomes in a second
+    /// and the book is rewritten whole.
+    async fn record_peer(&self, username: &str, outcome: PeerOutcome) {
+        let path = self
+            .cache_dir
+            .join("peers.json");
+        let mut books = PEER_BOOKS
+            .lock()
+            .await;
+        let book = match books.entry(self.addon_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PeerBook::load(path).await)
+            }
+        };
+        book.record(username, outcome, unix_now());
+        if book.flushing {
+            return;
+        }
+        book.flushing = true;
+        let addon_id = self.addon_id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut books = PEER_BOOKS
+                .lock()
+                .await;
+            if let Some(book) = books.get_mut(&addon_id) {
+                book.flush()
+                    .await;
+                book.flushing = false;
+            }
+        });
+    }
+
+    /// Ranking tier and measured throughput per peer, for the usernames given.
+    async fn peer_history(&self, usernames: &[String]) -> HashMap<String, (u8, u64)> {
+        let path = self
+            .cache_dir
+            .join("peers.json");
+        let mut books = PEER_BOOKS
+            .lock()
+            .await;
+        let book = match books.entry(self.addon_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PeerBook::load(path).await)
+            }
+        };
+        let now = unix_now();
+        usernames
+            .iter()
+            .filter_map(|username| {
+                let record = book
+                    .peers
+                    .get(username)?;
+                Some((
+                    username.clone(),
+                    (record.tier(now), record.rate),
+                ))
+            })
+            .collect()
+    }
+
     async fn mark_candidate_failed(&self, key: Uuid, username: &str, filename: &str) {
         let now = Instant::now();
         let mut failed = FAILED_CANDIDATES
@@ -1134,6 +1224,13 @@ impl SlskdAddon {
                         .filename,
                 )
                 .await;
+                self.record_peer(
+                    &attempt
+                        .candidate
+                        .username,
+                    PeerOutcome::Refused,
+                )
+                .await;
                 // Backfill on the next pass rather than waiting out the hedge
                 // delay; the exhaustion and deadline checks below still run.
                 next_start = Instant::now();
@@ -1273,6 +1370,7 @@ impl SlskdAddon {
             username,
             filename,
             size,
+            required_rate,
             ..
         } = descriptor
         else {
@@ -1301,6 +1399,7 @@ impl SlskdAddon {
             username.clone(),
             filename,
             *size,
+            *required_rate,
             start,
         );
         // Read the head of the requested range *before* answering. A queued,
@@ -1453,9 +1552,10 @@ impl SlskdAddon {
         media: &db::Media,
         mut info: StreamInfo,
     ) -> Result<StreamInfo> {
-        let StreamDescriptor::Local(ref source) = info.descriptor else {
+        let StreamDescriptor::Local(ref staged) = info.descriptor else {
             bail!("expected local audio");
         };
+        let source = staged.clone();
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let shared = !self
             .shared_music_dirs
@@ -1530,7 +1630,7 @@ impl SlskdAddon {
             format!("{key}.audio")
         };
         let path = audio_dir.join(filename);
-        tokio::fs::copy(source, temporary.path()).await?;
+        tokio::fs::copy(&source, temporary.path()).await?;
         temporary
             .persist(&path)
             .map_err(|e| e.error)?;
@@ -1548,10 +1648,11 @@ impl SlskdAddon {
                 debug!(%error, path = %path.display(), "could not set shared audio file mode");
             }
         }
-        let _ = tokio::fs::remove_file(source).await;
-        if let Some(parent) = source.parent() {
-            let _ = tokio::fs::remove_dir(parent).await;
-        }
+        // Publish the manifest *before* retiring the staging file. A client may
+        // still be reading the growing file through its batch descriptor, and
+        // it follows the move by looking the recording up in the cache: if the
+        // staging file disappeared first, that lookup found nothing and a
+        // playback that had just succeeded was failed at the finish line.
         info.descriptor = StreamDescriptor::Local(path);
         let raw = serde_json::to_vec(&info)?;
         let mut metadata = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
@@ -1562,6 +1663,10 @@ impl SlskdAddon {
                     .join(format!("{key}.json")),
             )
             .map_err(|e| e.error)?;
+        let _ = tokio::fs::remove_file(&source).await;
+        if let Some(parent) = source.parent() {
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
         if shared {
             self.queue_share_scan();
         }
@@ -1651,6 +1756,203 @@ impl SlskdAddon {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Peer reputation
+// ---------------------------------------------------------------------------
+
+/// What a peer did for us, remembered across recordings and across restarts.
+///
+/// Soulseek peers are other people's home machines: the same username is
+/// reliable or hopeless for *every* track, so the useful memory is per peer,
+/// not per recording. The per-recording [`FAILED_CANDIDATES`] list answers a
+/// different question — "this peer cannot serve *this* file" — and both matter.
+#[derive(Clone, Copy, Default, serde::Serialize, Deserialize)]
+struct PeerRecord {
+    /// Decayed count of complete, verified recordings delivered.
+    #[serde(default)]
+    good: f32,
+    /// Decayed count of refusals, stalls and mislabelled files.
+    #[serde(default)]
+    bad: f32,
+    /// Throughput measured on the last recording this peer completed, in bytes
+    /// per second. Peers advertise an upload speed and routinely lie; this is
+    /// what they actually did.
+    #[serde(default)]
+    rate: u64,
+    /// Unix seconds of the last outcome, for decay and for eviction.
+    #[serde(default)]
+    updated: i64,
+}
+
+/// How a peer ended its last job, worst to best.
+#[derive(Clone, Copy)]
+enum PeerOutcome {
+    /// Stopped sending, or crawled, with a player waiting on it.
+    Stalled,
+    /// Refused the transfer, or served a file that failed verification.
+    Refused,
+    /// Delivered a complete, decode-verified recording.
+    Delivered { bytes: u64, elapsed: Duration },
+}
+
+impl PeerRecord {
+    /// Counters as of `now`. Decay is applied on read so a record that is never
+    /// written again still ages.
+    fn aged(&self, now: i64) -> (f32, f32) {
+        let elapsed = now.saturating_sub(self.updated);
+        if elapsed <= 0 {
+            return (self.good, self.bad);
+        }
+        let factor = 0.5f64.powf(elapsed as f64 / PEER_HALF_LIFE_SECS) as f32;
+        (self.good * factor, self.bad * factor)
+    }
+
+    /// Ranking tier: 0 trusted, 1 unknown, 2 suspect. Suspect peers are sorted
+    /// last rather than excluded — a last resort still beats no music.
+    fn tier(&self, now: i64) -> u8 {
+        let (good, bad) = self.aged(now);
+        if bad >= 2.0 && bad > good * 2.0 {
+            2
+        } else if good >= 1.0 && good > bad {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn record(&mut self, outcome: PeerOutcome, now: i64) {
+        let (good, bad) = self.aged(now);
+        self.good = good;
+        self.bad = bad;
+        self.updated = now;
+        match outcome {
+            // A stall is worse than a refusal: a refusal costs a hedge delay,
+            // a stall already interrupted someone's listening.
+            PeerOutcome::Stalled => self.bad += 1.5,
+            PeerOutcome::Refused => self.bad += 1.0,
+            PeerOutcome::Delivered { bytes, elapsed } => {
+                self.good += 1.0;
+                let seconds = elapsed
+                    .as_secs_f64()
+                    .max(0.001);
+                self.rate = (bytes as f64 / seconds) as u64;
+            }
+        }
+    }
+}
+
+/// Peer reputation for one addon, persisted as a single small JSON file.
+struct PeerBook {
+    path: PathBuf,
+    peers: HashMap<String, PeerRecord>,
+    dirty: bool,
+    flushing: bool,
+}
+
+impl PeerBook {
+    async fn load(path: PathBuf) -> Self {
+        let peers = match tokio::fs::read(&path).await {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|error| {
+                warn!(%error, path = %path.display(), "unreadable slskd peer book; starting over");
+                HashMap::new()
+            }),
+            Err(_) => HashMap::new(),
+        };
+        Self {
+            path,
+            peers,
+            dirty: false,
+            flushing: false,
+        }
+    }
+
+    fn record(&mut self, username: &str, outcome: PeerOutcome, now: i64) {
+        self.peers
+            .entry(username.to_owned())
+            .or_default()
+            .record(outcome, now);
+        if self
+            .peers
+            .len()
+            > PEER_BOOK_CAPACITY
+        {
+            // Forget the least recently seen peers. Soulseek has far more
+            // usernames than this box will ever download from twice.
+            let mut seen: Vec<_> = self
+                .peers
+                .iter()
+                .map(|(name, record)| (record.updated, name.clone()))
+                .collect();
+            seen.sort_unstable();
+            for (_, name) in seen
+                .into_iter()
+                .take(
+                    self.peers
+                        .len()
+                        - PEER_BOOK_CAPACITY,
+                )
+            {
+                self.peers
+                    .remove(&name);
+            }
+        }
+        self.dirty = true;
+    }
+
+    async fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Ok(raw) = serde_json::to_vec(&self.peers) else {
+            return;
+        };
+        if let Some(parent) = self
+            .path
+            .parent()
+        {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let temporary = self
+            .path
+            .with_extension("json.tmp");
+        if tokio::fs::write(&temporary, &raw)
+            .await
+            .is_ok()
+        {
+            let _ = tokio::fs::rename(&temporary, &self.path).await;
+        }
+    }
+}
+
+/// Reorder ranked candidates by what we remember about their peers.
+///
+/// Stable, so the search ranking (format, free slot, queue, advertised speed)
+/// still decides between peers we know nothing about, and a suspect peer is
+/// merely last rather than excluded.
+fn prefer_known_good_peers(
+    candidates: &mut [Candidate],
+    history: &HashMap<String, (u8, u64)>,
+) {
+    candidates.sort_by_key(|candidate| {
+        let (tier, rate) = history
+            .get(&candidate.username)
+            .copied()
+            .unwrap_or((1, 0));
+        // Bucketed so a trivial throughput difference does not reshuffle peers
+        // the search ranked deliberately.
+        (tier, std::cmp::Reverse(rate / CHUNK_BYTES as u64))
+    });
+}
+
+/// Unix seconds. Used only for decay and eviction, so a clock step is harmless.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Bytes a reader can see on disk right now, following slskd's incomplete file
 /// and then the completed one. `bytesTransferred` is slskd's own counter and can
 /// run ahead of what has been flushed, so progress is judged by the file.
@@ -1689,13 +1991,18 @@ struct GrowingReader {
     username: String,
     filename: String,
     expected_size: u64,
+    /// Bytes per second the recording needs to play in real time, or zero when
+    /// its duration is unknown.
+    required_rate: u64,
     cursor: u64,
     file: Option<tokio::fs::File>,
     opened_path: Option<PathBuf>,
     transfer: Option<Transfer>,
+    started: Instant,
     last_status: Instant,
     last_progress: Instant,
     last_bytes: i64,
+    buffer: Vec<u8>,
 }
 
 impl GrowingReader {
@@ -1706,6 +2013,7 @@ impl GrowingReader {
         username: String,
         filename: String,
         expected_size: u64,
+        required_rate: u64,
         start: u64,
     ) -> Self {
         Self {
@@ -1715,13 +2023,16 @@ impl GrowingReader {
             username,
             filename,
             expected_size,
+            required_rate,
             cursor: start,
             file: None,
             opened_path: None,
             transfer: None,
+            started: Instant::now(),
             last_status: Instant::now() - Duration::from_secs(1),
             last_progress: Instant::now(),
             last_bytes: 0,
+            buffer: vec![0u8; CHUNK_BYTES],
         }
     }
 
@@ -1783,7 +2094,7 @@ impl GrowingReader {
         }
     }
 
-    async fn retire(&self, reason: String) -> std::io::Error {
+    async fn retire(&self, outcome: PeerOutcome, reason: String) -> std::io::Error {
         self.addon
             .retire_candidate(
                 self.batch_id,
@@ -1792,16 +2103,41 @@ impl GrowingReader {
                 &self.filename,
             )
             .await;
+        self.addon
+            .record_peer(&self.username, outcome)
+            .await;
         warn!(peer = %self.username, %reason, "Soulseek peer retired mid-stream");
         std::io::Error::other(reason)
+    }
+
+    /// True when this peer cannot keep up with the recording it is serving.
+    ///
+    /// A peer that has stopped dead is caught by the stall timeout; this catches
+    /// the one that trickles, which never stalls and so used to keep the player
+    /// rebuffering until the listener gave up — and, because the descriptor
+    /// stayed live, every retry got the same trickling peer back.
+    fn too_slow(&self) -> bool {
+        if self.required_rate == 0 {
+            return false;
+        }
+        let elapsed = self
+            .started
+            .elapsed();
+        if elapsed < RATE_GRACE {
+            return false;
+        }
+        let delivered = self
+            .last_bytes
+            .max(0) as f64;
+        delivered / elapsed.as_secs_f64() < self.required_rate as f64 * RATE_FLOOR
     }
 
     /// The next chunk of at most `limit` bytes, or `None` once the transfer has
     /// completed and delivered everything it advertised.
     async fn next(&mut self, limit: u64) -> std::io::Result<Option<bytes::Bytes>> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let mut buffer = vec![0u8; limit.min(64 * 1024) as usize];
-        if buffer.is_empty() {
+        let want = limit.min(CHUNK_BYTES as u64) as usize;
+        if want == 0 {
             return Ok(None);
         }
         loop {
@@ -1825,7 +2161,10 @@ impl GrowingReader {
                     .state
                     .clone();
                 return Err(self
-                    .retire(format!("Soulseek transfer failed: {state}"))
+                    .retire(
+                        PeerOutcome::Refused,
+                        format!("Soulseek transfer failed: {state}"),
+                    )
                     .await);
             }
             let succeeded = transfer.succeeded();
@@ -1856,15 +2195,15 @@ impl GrowingReader {
                         .len()
                         .saturating_sub(self.cursor);
                     if available > 0 {
-                        let count = available.min(buffer.len() as u64) as usize;
+                        let count = available.min(want as u64) as usize;
                         let read = file
-                            .read(&mut buffer[..count])
+                            .read(&mut self.buffer[..count])
                             .await?;
                         if read > 0 {
                             self.cursor += read as u64;
                             self.last_progress = Instant::now();
                             return Ok(Some(bytes::Bytes::copy_from_slice(
-                                &buffer[..read],
+                                &self.buffer[..read],
                             )));
                         }
                     }
@@ -1878,19 +2217,18 @@ impl GrowingReader {
                         // only delay the inevitable.
                         return Err(self
                             .retire(
+                                PeerOutcome::Refused,
                                 "Soulseek file ended before its advertised size"
                                     .to_string(),
                             )
                             .await);
                     }
                 }
-                None if succeeded => {
-                    return Err(self
-                        .retire(
-                            "Soulseek file disappeared after completion".to_string(),
-                        )
-                        .await);
-                }
+                // No readable file yet. For a completed transfer this is the
+                // brief window while publication moves it into its permanent
+                // home, so wait for the manifest rather than condemning a peer
+                // that just delivered the whole recording. The stall timeout
+                // below still bounds the wait if the file is really gone.
                 None => {}
             }
             if self
@@ -1904,7 +2242,23 @@ impl GrowingReader {
                     .addon
                     .stall_timeout;
                 return Err(self
-                    .retire(format!("Soulseek peer delivered nothing for {stall:?}"))
+                    .retire(
+                        PeerOutcome::Stalled,
+                        format!("Soulseek peer delivered nothing for {stall:?}"),
+                    )
+                    .await);
+            }
+            // Only judged while starved: a client reading a short range is not
+            // waiting on throughput, and must not cost the peer its reputation.
+            if self.too_slow() {
+                let required = self.required_rate;
+                return Err(self
+                    .retire(
+                        PeerOutcome::Stalled,
+                        format!(
+                            "Soulseek peer cannot sustain {required} B/s for this recording"
+                        ),
+                    )
                     .await);
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2250,12 +2604,28 @@ impl StreamAddon for SlskdAddon {
                     ranked.push(option.clone());
                 }
             }
+            // Peer memory decides between equals. Soulseek usernames are other
+            // people's machines: one that has delivered complete recordings
+            // before will almost certainly do it again, and one that refused or
+            // stalled will almost certainly do that again — for every track, not
+            // just this one. Sort by remembered tier, then by the throughput the
+            // peer actually achieved last time (peers advertise an upload speed
+            // and routinely overstate it). The sort is stable, so the existing
+            // format/slot/queue/speed ranking still orders peers we know nothing
+            // about, and a suspect peer is merely last, never excluded.
+            let history = self
+                .peer_history(
+                    &ranked
+                        .iter()
+                        .map(|candidate| candidate.username.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .await;
+            prefer_known_good_peers(&mut ranked, &history);
             ranked.extend(demoted);
             let (batch_id, candidate, mut guard) = self
                 .start_responsive_batch(&ranked, key, deadline)
                 .await?;
-            // The background worker registers its own guard from here.
-            guard.disarm();
             let codec = match candidate.extension.as_str() {
                 "mp3" => "mp3",
                 "flac" => "flac",
@@ -2286,6 +2656,11 @@ impl StreamAddon for SlskdAddon {
                     username: candidate.username.clone(),
                     filename: candidate.filename.clone(),
                     size: candidate.size.max(0) as u64,
+                    required_rate: media
+                        .runtime
+                        .filter(|seconds| *seconds > 0)
+                        .map(|seconds| candidate.size.max(0) as u64 / seconds as u64)
+                        .unwrap_or(0),
                 },
                 name: Some(format!("Soulseek · {}", candidate.extension.to_uppercase())),
                 description: Some(format!("via {}", candidate.username)),
@@ -2296,26 +2671,43 @@ impl StreamAddon for SlskdAddon {
                 ..Default::default()
             };
             ACTIVE_ACQUISITIONS.lock().await.insert(key, info.clone());
+            // Keep the winner guarded until the worker that owns its
+            // cancellation is actually spawned: the acquisition budget can
+            // expire while this future is still awaiting, and an unguarded
+            // batch would leak a server-side transfer.
+            guard.disarm();
             let addon = self.clone();
             let worker_media = media.clone();
             let worker_candidate = candidate.clone();
             let failed_candidate = (candidate.username.clone(), candidate.filename.clone());
             let item_id = media.id;
+            let delivered_bytes = candidate.size.max(0) as u64;
             tokio::spawn(async move {
                 let _slot = slot;
+                let started = Instant::now();
                 let result = tokio::time::timeout(
                     Duration::from_secs(15 * 60),
                     addon.finish_started_batch(batch_id, worker_candidate, worker_media, key),
                 ).await;
                 match result {
-                    Ok(Ok(_)) => info!(item_id = %item_id, "Soulseek track verified, cached, and shared"),
+                    Ok(Ok(_)) => {
+                        addon.record_peer(&failed_candidate.0, PeerOutcome::Delivered {
+                            bytes: delivered_bytes,
+                            elapsed: started.elapsed(),
+                        }).await;
+                        info!(item_id = %item_id, peer = %failed_candidate.0, "Soulseek track verified, cached, and shared");
+                    }
                     Ok(Err(error)) => {
                         addon.mark_candidate_failed(key, &failed_candidate.0, &failed_candidate.1).await;
-                        warn!(item_id = %item_id, %error, "Soulseek progressive acquisition failed");
+                        // A file that fails verification is as useless to us as
+                        // a refusal, and says the same thing about the peer.
+                        addon.record_peer(&failed_candidate.0, PeerOutcome::Refused).await;
+                        warn!(item_id = %item_id, peer = %failed_candidate.0, %error, "Soulseek progressive acquisition failed");
                     }
                     Err(_) => {
                         addon.mark_candidate_failed(key, &failed_candidate.0, &failed_candidate.1).await;
-                        warn!(item_id = %item_id, "Soulseek progressive acquisition exceeded 15 minute limit");
+                        addon.record_peer(&failed_candidate.0, PeerOutcome::Stalled).await;
+                        warn!(item_id = %item_id, peer = %failed_candidate.0, "Soulseek progressive acquisition exceeded 15 minute limit");
                     }
                 }
                 ACTIVE_ACQUISITIONS.lock().await.remove(&key);
@@ -2513,6 +2905,234 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn peer_memory_ages_out_so_one_bad_night_is_not_a_ban() {
+        let now = unix_now();
+        let mut peer = PeerRecord::default();
+        assert_eq!(peer.tier(now), 1, "an unseen peer is merely unknown");
+
+        peer.record(PeerOutcome::Stalled, now);
+        peer.record(PeerOutcome::Refused, now);
+        assert_eq!(peer.tier(now), 2, "two bad jobs in a row make a peer suspect");
+
+        // Four half-lives later the same record is close to neutral again.
+        let later = now + (PEER_HALF_LIFE_SECS as i64) * 4;
+        assert_eq!(peer.tier(later), 1);
+
+        let mut good = PeerRecord::default();
+        good.record(
+            PeerOutcome::Delivered {
+                bytes: 10_000_000,
+                elapsed: Duration::from_secs(10),
+            },
+            now,
+        );
+        assert_eq!(good.tier(now), 0);
+        assert_eq!(good.rate, 1_000_000, "throughput is measured, not advertised");
+    }
+
+    #[test]
+    fn remembered_peers_outrank_unknown_ones_without_reshuffling_the_rest() {
+        let mut candidates = vec![
+            fixture_candidate("suspect", 1),
+            fixture_candidate("unknown-a", 1),
+            fixture_candidate("unknown-b", 1),
+            fixture_candidate("slow-but-good", 1),
+            fixture_candidate("fast-and-good", 1),
+        ];
+        let history = HashMap::from([
+            ("suspect".to_string(), (2u8, 0u64)),
+            ("slow-but-good".to_string(), (0, 200_000)),
+            ("fast-and-good".to_string(), (0, 4_000_000)),
+        ]);
+
+        prefer_known_good_peers(&mut candidates, &history);
+
+        let order: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| {
+                candidate
+                    .username
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "fast-and-good",
+                "slow-but-good",
+                "unknown-a",
+                "unknown-b",
+                "suspect"
+            ],
+            "proven peers first, fastest first among them; unknown peers keep \
+             the search ranking's order; a suspect peer is last but still tried"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_memory_survives_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join("peers.json");
+        let now = unix_now();
+
+        let mut book = PeerBook::load(path.clone()).await;
+        book.record("reliable", PeerOutcome::Delivered {
+            bytes: 5_000_000,
+            elapsed: Duration::from_secs(5),
+        }, now);
+        book.record("hopeless", PeerOutcome::Stalled, now);
+        book.record("hopeless", PeerOutcome::Refused, now);
+        book.flush()
+            .await;
+
+        let reloaded = PeerBook::load(path).await;
+        assert_eq!(
+            reloaded
+                .peers
+                .get("reliable")
+                .unwrap()
+                .tier(now),
+            0
+        );
+        assert_eq!(
+            reloaded
+                .peers
+                .get("hopeless")
+                .unwrap()
+                .tier(now),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stall_is_remembered_against_the_peer_for_every_other_track() {
+        let root = tempfile::tempdir().unwrap();
+        let mut addon = addon();
+        // The peer book is global and keyed by addon; keep this test's book to
+        // itself.
+        addon.addon_id = Uuid::new_v4();
+        addon.cache_dir = root
+            .path()
+            .to_owned();
+
+        addon
+            .record_peer("deadweight", PeerOutcome::Stalled)
+            .await;
+        addon
+            .record_peer("deadweight", PeerOutcome::Stalled)
+            .await;
+        let history = addon
+            .peer_history(&["deadweight".to_string()])
+            .await;
+
+        assert_eq!(
+            history
+                .get("deadweight")
+                .map(|(tier, _)| *tier),
+            Some(2),
+            "a peer that stalled twice is demoted for every recording, not just \
+             the one it ruined"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_transfer_follows_its_file_into_the_published_location() {
+        use http_body_util::BodyExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        addon.stall_timeout = Duration::from_secs(5);
+        tokio::fs::create_dir_all(&addon.cache_dir)
+            .await
+            .unwrap();
+        let batch_id = Uuid::new_v4();
+        let cache_key = Uuid::new_v4();
+        let filename = "artist\\album\\test.flac";
+        // A succeeded transfer whose staging file is already gone: exactly the
+        // window in which publication moves the recording to its permanent
+        // home. Condemning the peer here failed playbacks that had just
+        // succeeded.
+        state
+            .batches
+            .lock()
+            .await
+            .insert(
+                batch_id.to_string(),
+                serde_json::json!({
+                    "transfers": [{
+                        "id": Uuid::new_v4().to_string(),
+                        "filename": filename,
+                        "state": "Completed, Succeeded",
+                        "localFilename": root.path().join("already-moved.flac"),
+                        "bytesTransferred": 4
+                    }]
+                }),
+            );
+
+        let published = addon
+            .cache_dir
+            .join(format!("{cache_key}.audio"));
+        let publisher = addon.clone();
+        let published_for_writer = published.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::fs::write(&published_for_writer, b"abcd")
+                .await
+                .unwrap();
+            let info = StreamInfo {
+                descriptor: StreamDescriptor::Local(published_for_writer),
+                size: Some(4),
+                probe_data: Some(Default::default()),
+                ..Default::default()
+            };
+            tokio::fs::write(
+                publisher
+                    .cache_dir
+                    .join(format!("{cache_key}.json")),
+                serde_json::to_vec(&info).unwrap(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let response = addon
+            .serve_growing(
+                &StreamDescriptor::SlskdGrowing {
+                    addon_id: addon.addon_id,
+                    batch_id,
+                    cache_key,
+                    username: "good".into(),
+                    filename: filename.into(),
+                    size: 4,
+                    required_rate: 0,
+                },
+                &http::HeaderMap::new(),
+            )
+            .await
+            .expect("publication must not fail a completed playback");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"abcd");
+        assert!(
+            !addon
+                .candidate_is_failed(cache_key, &fixture_candidate("good", 4))
+                .await,
+            "the peer delivered the whole recording and must not be retired"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_stalled_peer_is_retired_instead_of_hanging_the_response() {
         let root = tempfile::tempdir().unwrap();
@@ -2522,6 +3142,9 @@ mod tests {
         )
         .await;
         addon.stall_timeout = Duration::from_millis(200);
+        // The peer book is global and keyed by addon; keep this test's book to
+        // itself.
+        addon.addon_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
         let cache_key = Uuid::new_v4();
         let filename = "artist\\album\\test.flac";
@@ -2547,6 +3170,7 @@ mod tests {
             username: "stalled".into(),
             filename: filename.into(),
             size: 4096,
+            required_rate: 0,
         };
         ACTIVE_ACQUISITIONS
             .lock()
@@ -3068,6 +3692,7 @@ mod tests {
                     username: "peer".into(),
                     filename: filename.into(),
                     size: 4,
+                    required_rate: 0,
                 },
                 &headers,
             )

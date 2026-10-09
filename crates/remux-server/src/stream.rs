@@ -92,6 +92,11 @@ pub enum StreamDescriptor {
         username: String,
         filename: String,
         size: u64,
+        /// Bytes per second the recording needs to play in real time, or zero
+        /// when its duration is unknown. A peer that falls far below this is
+        /// abandoned so the client's retry can pick a faster one.
+        #[serde(default)]
+        required_rate: u64,
     },
 }
 

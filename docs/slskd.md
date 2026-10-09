@@ -10,13 +10,41 @@ cancelled. If no peer delivers a byte inside the acquisition budget, the addon
 reports no stream so the resolver can try another provider, rather than handing over
 a descriptor the player can never read.
 
+## Peer memory
+
+Soulseek peers are other people's machines, so the same username tends to be
+reliable or hopeless for *every* track. Remux keeps a small reputation book in
+`<data_dir>/music/slskd/peers.json`, surviving restarts, recording for each peer
+how many complete verified recordings it delivered, how many times it refused or
+stalled, and the throughput it actually achieved last time — peers advertise an
+upload speed and routinely overstate it.
+
+Candidates are sorted by that memory before the race starts: proven peers first
+(fastest measured first), then peers we know nothing about in the search's own
+format/slot/queue order, then suspect ones. A suspect peer is sorted last, never
+excluded — a last resort still beats no music. Outcomes decay with a one-week
+half-life, so a peer that had a bad night is close to unknown again a fortnight
+later and nobody is banned for good. The book is capped at 4,096 peers, forgetting
+the least recently seen first.
+
+This is separate from the per-recording failed-candidate list, which answers a
+different question: "this peer cannot serve *this* file" — a mislabelled copy, a
+wrong duration, a bad decode.
+
 The winner is served as a range-capable stream of slskd's growing partial file
 while a background worker finishes the transfer. The first chunk of the requested
 range is read **before** the response headers are sent, so a client never receives
-a `Content-Length` that will not be filled. While streaming, a peer that delivers
-no new bytes for `stall_timeout_secs` is abandoned: the response fails, the peer is
-excluded from retries for thirty minutes, and the in-flight descriptor is dropped so
-the client's retry resolves onto a different peer. The completed file is checked
+a `Content-Length` that will not be filled. While streaming, a peer is abandoned if it
+delivers no new bytes for `stall_timeout_secs`, or — once past a ten-second grace
+period, and only while the reader is actually starved — if its average throughput
+falls below half the recording's real-time bitrate. A peer that trickles never
+stalls, so without that check the player rebuffered until the listener gave up.
+Abandoning means the response fails, the peer is excluded from retries for this
+recording for thirty minutes, its reputation is marked down, and the in-flight
+descriptor is dropped so the client's retry resolves onto a different peer.
+Dropping the descriptor matters: `get_streams` answers from the in-flight map
+before it consults the failed list, so otherwise every retry replayed the same
+dead transfer. The completed file is checked
 against its advertised byte count,
 decoded, and checked for duration before Remux publishes it and its private probe
 manifest. By default, audio is stored under `<data_dir>/music/slskd/`. Set
