@@ -32,13 +32,31 @@ different question: "this peer cannot serve *this* file" — a mislabelled copy,
 wrong duration, a bad decode.
 
 The winner is served as a range-capable stream of slskd's growing partial file
-while a background worker finishes the transfer. The first chunk of the requested
-range is read **before** the response headers are sent, so a client never receives
-a `Content-Length` that will not be filled. While streaming, a peer is abandoned if it
-delivers no new bytes for `stall_timeout_secs`, or — once past a ten-second grace
-period, and only while the reader is actually starved — if its average throughput
-falls below half the recording's real-time bitrate. A peer that trickles never
-stalls, so without that check the player rebuffered until the listener gave up.
+while a background worker finishes the transfer.
+
+`prebuffer_seconds` of audio are read **before** the response headers are sent,
+capped at the length the client asked for and at 8 MiB. That serves two purposes.
+A client never receives a `Content-Length` that will not be filled, because a
+queued or crawling peer fails here instead — where the error can still be
+recovered — rather than leaving the player on an open connection until it gives
+up. And the player starts with a real buffer: answering after a single 64 KiB
+chunk is half a second of FLAC, which leaves playback riding the peer's live
+throughput so that every dip is an audible gap.
+
+Once the reader catches up with the write head it withholds bytes until a quarter
+of that lead is rebuilt, rather than passing on the few hundred bytes that just
+landed. A player refills in one burst far better than it copes with a permanent
+trickle. The withholding is capped at three seconds, because a trickle still beats
+a long silence.
+
+While streaming, a peer is abandoned if it delivers no new bytes for
+`stall_timeout_secs`, or if — once past a ten-second grace period — its average
+throughput falls below the recording's real-time bitrate. The bar is exactly 1.0×
+rather than a fraction below it: a peer that delivers a recording more slowly than
+it plays cannot support progressive playback at all, and it never stalls, so
+anything more lenient guarantees stutter. In absolute terms the bar is low — a
+24 MB, four-minute FLAC needs only about 96 KiB/s.
+
 Abandoning means the response fails, the peer is excluded from retries for this
 recording for thirty minutes, its reputation is marked down, and the in-flight
 descriptor is dropped so the client's retry resolves onto a different peer.
@@ -87,6 +105,9 @@ Add **Soulseek (slskd)** in the Remux dashboard. Configure:
 - `acquire_timeout_secs`: total acquisition budget, default 40 seconds.
 - `hedge_delay_ms`: delay before additional candidates start, default 150 ms.
 - `max_peers`: maximum concurrent candidates per track, default 3.
+- `prebuffer_seconds`: seconds of audio to buffer before answering the first
+  request for a still-downloading track, default 10. Higher resists peer hiccups
+  at the cost of start latency; it never waits for more than the client asked for.
 - `stall_timeout_secs`: how long a playing transfer may deliver no new bytes
   before the peer is abandoned and retired, default 20.
 

@@ -58,10 +58,29 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// peer that cannot keep up with playback.
 const RATE_GRACE: Duration = Duration::from_secs(10);
 
-/// Fraction of a recording's real-time bitrate a peer must sustain. Clients
-/// buffer ahead, so a transfer only has to stay in the same order of magnitude;
-/// what this catches is the peer trickling at a few KiB/s.
-const RATE_FLOOR: f64 = 0.5;
+/// Multiple of a recording's real-time bitrate a peer must sustain.
+///
+/// Exactly 1.0, and not a safety margin below it: a peer that delivers the
+/// recording more slowly than it plays cannot support progressive playback at
+/// all. A fraction here looks lenient but guarantees stutter — a peer at 0.7×
+/// never stalls, so it was kept, and the player underran forever. The bar is
+/// low in absolute terms (a 24 MB, four-minute FLAC needs only ~96 KiB/s), so
+/// healthy peers are nowhere near it.
+const RATE_FLOOR: f64 = 1.0;
+
+/// Longest the reader will withhold bytes while rebuilding a lead. Past this it
+/// serves whatever has arrived: a trickle beats a long silence, and a peer that
+/// genuinely cannot keep up is retired by the rate floor anyway.
+const REBUILD_LIMIT: Duration = Duration::from_secs(3);
+
+/// Lead to rebuild after the reader catches the write head, as a fraction of the
+/// configured prebuffer.
+const REBUILD_FRACTION: u64 = 4;
+
+/// Hard ceiling on the prebuffer, however long the configured lead is. It is
+/// held in memory per in-flight request, and a lossless recording's bitrate must
+/// not turn a generous setting into tens of megabytes per listener.
+const PREBUFFER_CEILING: u64 = 8 * 1024 * 1024;
 
 /// Half-life of a remembered peer outcome. A peer that was broken a fortnight
 /// ago is close to unknown again, so a bad night never bans anyone for good.
@@ -205,6 +224,17 @@ impl AddonPreset for SlskdPreset {
                     },
                 },
                 AddonOption {
+                    id: "prebuffer_seconds".to_string(),
+                    name: "Playback lead (seconds)".to_string(),
+                    description: Some("Seconds of audio to buffer before answering the first request for a still-downloading track. Higher resists peer hiccups; lower starts sooner. Never waits for more than the client asked for.".to_string()),
+                    required: false,
+                    default: Some(serde_json::Value::from(10)),
+                    kind: AddonOptionType::Number {
+                        min: Some(0),
+                        max: Some(120),
+                    },
+                },
+                AddonOption {
                     id: "stall_timeout_secs".to_string(),
                     name: "Peer stall timeout (seconds)".to_string(),
                     description: Some("How long a playing transfer may deliver no new bytes before the peer is abandoned and retired. Lower recovers faster; higher tolerates a peer's upload queue.".to_string()),
@@ -289,6 +319,8 @@ impl AddonPreset for SlskdPreset {
             stall_timeout: Duration::from_secs(
                 number(cfg, "stall_timeout_secs", 20).clamp(3, 300) as u64,
             ),
+            prebuffer_seconds: number(cfg, "prebuffer_seconds", 10).clamp(0, 120)
+                as u64,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -600,6 +632,7 @@ pub struct SlskdAddon {
     hedge_delay: Duration,
     max_peers: usize,
     stall_timeout: Duration,
+    prebuffer_seconds: u64,
 }
 
 impl SlskdAddon {
@@ -1429,6 +1462,13 @@ impl SlskdAddon {
             .saturating_add(1);
         let filename = filename.clone();
         let content_type = crate::stream::mime_from_path(Path::new(&filename));
+        // Seconds of audio to hold before answering, converted to bytes and
+        // never more than the client asked for — a tail range probing a FLAC's
+        // metadata must not wait for the whole file.
+        let prebuffer_bytes = required_rate
+            .saturating_mul(self.prebuffer_seconds)
+            .min(length)
+            .min(PREBUFFER_CEILING);
         let mut reader = GrowingReader::new(
             self.clone(),
             *batch_id,
@@ -1437,23 +1477,34 @@ impl SlskdAddon {
             filename,
             *size,
             *required_rate,
+            (prebuffer_bytes / REBUILD_FRACTION).max(CHUNK_BYTES as u64),
             start,
         );
-        // Read the head of the requested range *before* answering. A queued,
-        // crawling, or seek-past-the-write-head peer used to be answered with a
-        // 200/206 and a `Content-Length` the body could never fill: the player
-        // sat on an open connection until it gave up, which is what a listener
-        // sees as a track that errors or skips. Failing here instead retires
-        // the peer and lets the client's retry land on a different one.
-        let primed = if length == 0 {
-            bytes::Bytes::new()
-        } else {
-            reader
-                .next(length)
+        // Build the lead *before* answering, for two reasons.
+        //
+        // A queued, crawling, or seek-past-the-write-head peer used to be
+        // answered with a 200/206 and a `Content-Length` the body could never
+        // fill: the player sat on an open connection until it gave up, which is
+        // what a listener sees as a track that errors or skips. Failing here
+        // instead retires the peer and lets the client's retry land on a
+        // different one.
+        //
+        // And a single chunk is not a buffer. Answering after 64 KiB — half a
+        // second of FLAC — leaves the player riding the peer's live throughput,
+        // so every dip is an audible gap. Hand it several seconds up front.
+        let mut primed: Vec<bytes::Bytes> = Vec::new();
+        let mut collected = 0u64;
+        while collected < prebuffer_bytes.max(1) && collected < length {
+            let Some(chunk) = reader
+                .next(length - collected)
                 .await
                 .context("prime Soulseek stream")?
-                .unwrap_or_default()
-        };
+            else {
+                break;
+            };
+            collected += chunk.len() as u64;
+            primed.push(chunk);
+        }
         let body_stream: std::pin::Pin<
             Box<
                 dyn futures_util::Stream<
@@ -1461,9 +1512,9 @@ impl SlskdAddon {
                     > + Send,
             >,
         > = Box::pin(async_stream::try_stream! {
-            let mut remaining = length - primed.len() as u64;
-            if !primed.is_empty() {
-                yield primed;
+            let mut remaining = length - collected;
+            for chunk in primed {
+                yield chunk;
             }
             while remaining > 0 {
                 let Some(chunk) = reader.next(remaining).await? else { break };
@@ -1990,6 +2041,16 @@ fn prefer_known_good_peers(
     });
 }
 
+/// True when `delivered` bytes in `elapsed` cannot keep up with a recording that
+/// needs `required_rate` bytes per second to play. An unknown duration (zero
+/// rate) and anything inside the grace period are never held against a peer.
+fn falls_behind(delivered: u64, elapsed: Duration, required_rate: u64) -> bool {
+    if required_rate == 0 || elapsed < RATE_GRACE {
+        return false;
+    }
+    delivered as f64 / elapsed.as_secs_f64() < required_rate as f64 * RATE_FLOOR
+}
+
 /// Unix seconds. Used only for decay and eviction, so a clock step is harmless.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -2048,6 +2109,10 @@ struct GrowingReader {
     last_progress: Instant,
     last_bytes: i64,
     buffer: Vec<u8>,
+    /// Lead to rebuild after the reader catches the write head, in bytes.
+    rebuild_bytes: u64,
+    /// When the current rebuild started, if one is in progress.
+    rebuilding_since: Option<Instant>,
 }
 
 impl GrowingReader {
@@ -2059,6 +2124,7 @@ impl GrowingReader {
         filename: String,
         expected_size: u64,
         required_rate: u64,
+        rebuild_bytes: u64,
         start: u64,
     ) -> Self {
         Self {
@@ -2078,6 +2144,8 @@ impl GrowingReader {
             last_progress: Instant::now(),
             last_bytes: 0,
             buffer: vec![0u8; CHUNK_BYTES],
+            rebuild_bytes,
+            rebuilding_since: None,
         }
     }
 
@@ -2162,19 +2230,13 @@ impl GrowingReader {
     /// rebuffering until the listener gave up — and, because the descriptor
     /// stayed live, every retry got the same trickling peer back.
     fn too_slow(&self) -> bool {
-        if self.required_rate == 0 {
-            return false;
-        }
-        let elapsed = self
-            .started
-            .elapsed();
-        if elapsed < RATE_GRACE {
-            return false;
-        }
-        let delivered = self
-            .last_bytes
-            .max(0) as f64;
-        delivered / elapsed.as_secs_f64() < self.required_rate as f64 * RATE_FLOOR
+        falls_behind(
+            self.last_bytes
+                .max(0) as u64,
+            self.started
+                .elapsed(),
+            self.required_rate,
+        )
     }
 
     /// The next chunk of at most `limit` bytes, or `None` once the transfer has
@@ -2239,7 +2301,20 @@ impl GrowingReader {
                         .await?
                         .len()
                         .saturating_sub(self.cursor);
-                    if available > 0 {
+                    // Once the reader has caught the write head, handing back
+                    // the few hundred bytes that just landed keeps the client's
+                    // buffer at zero, so every hiccup downstream is audible.
+                    // Withhold until a lead is rebuilt and let the player refill
+                    // in one burst instead — but never for long, because a
+                    // trickle still beats a long silence.
+                    let lead = match self.rebuilding_since {
+                        Some(since) if since.elapsed() < REBUILD_LIMIT => {
+                            self.rebuild_bytes
+                                .min(limit)
+                        }
+                        _ => 1,
+                    };
+                    if available >= lead || succeeded {
                         let count = available.min(want as u64) as usize;
                         let read = file
                             .read(&mut self.buffer[..count])
@@ -2247,10 +2322,14 @@ impl GrowingReader {
                         if read > 0 {
                             self.cursor += read as u64;
                             self.last_progress = Instant::now();
+                            self.rebuilding_since = None;
                             return Ok(Some(bytes::Bytes::copy_from_slice(
                                 &self.buffer[..read],
                             )));
                         }
+                    }
+                    if available == 0 && self.rebuilding_since.is_none() {
+                        self.rebuilding_since = Some(Instant::now());
                     }
                     if succeeded {
                         if self.cursor >= self.expected_size {
@@ -2813,6 +2892,7 @@ mod tests {
             hedge_delay: Duration::from_millis(2500),
             max_peers: 3,
             stall_timeout: Duration::from_secs(20),
+            prebuffer_seconds: 10,
         }
     }
 
@@ -3081,6 +3161,116 @@ mod tests {
             "a peer that stalled twice is demoted for every recording, not just \
              the one it ruined"
         );
+    }
+
+    #[test]
+    fn a_peer_slower_than_the_recording_plays_is_judged_too_slow() {
+        let past_grace = RATE_GRACE * 2;
+        let seconds = past_grace.as_secs();
+
+        // Nothing is judged inside the grace period: a slow handshake and
+        // slskd's first flush are not a verdict on the peer.
+        assert!(!falls_behind(0, RATE_GRACE / 2, 100_000));
+        // Exactly real time is good enough; the bar is 1.0x, not a margin above.
+        assert!(!falls_behind(100_000 * seconds, past_grace, 100_000));
+        // Half real time never stalls, so without this check the peer was kept
+        // and the player underran for the whole track.
+        assert!(falls_behind(50_000 * seconds, past_grace, 100_000));
+        // An unknown duration means there is no bar to apply.
+        assert!(!falls_behind(1, past_grace, 0));
+    }
+
+    #[tokio::test]
+    async fn a_playback_lead_is_built_before_the_response_is_answered() {
+        use http_body_util::BodyExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut addon, state, server) = fake_slskd(
+            root.path()
+                .to_owned(),
+        )
+        .await;
+        addon.addon_id = Uuid::new_v4();
+        addon.prebuffer_seconds = 2;
+        let partial = root
+            .path()
+            .join("growing.flac");
+        tokio::fs::write(&partial, vec![1u8; 4_096])
+            .await
+            .unwrap();
+        let batch_id = Uuid::new_v4();
+        let filename = "artist\\album\\track.flac";
+        state
+            .batches
+            .lock()
+            .await
+            .insert(
+                batch_id.to_string(),
+                serde_json::json!({
+                    "transfers": [{
+                        "id": Uuid::new_v4().to_string(),
+                        "filename": filename,
+                        "state": "InProgress",
+                        "incompleteFilename": partial,
+                        "bytesTransferred": 4_096
+                    }]
+                }),
+            );
+
+        // Two seconds of lead at 10 KiB/s of audio is 20 KiB; only 4 KiB exists.
+        let writer = partial.clone();
+        let state_for_writer = state.clone();
+        let batch_for_writer = batch_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::fs::write(&writer, vec![1u8; 40_960])
+                .await
+                .unwrap();
+            let mut batches = state_for_writer
+                .batches
+                .lock()
+                .await;
+            let batch = batches
+                .get_mut(&batch_for_writer)
+                .unwrap();
+            batch["transfers"][0]["bytesTransferred"] =
+                serde_json::json!(40_960);
+            batch["transfers"][0]["state"] =
+                serde_json::json!("Completed, Succeeded");
+            batch["transfers"][0]["localFilename"] =
+                serde_json::json!(writer);
+        });
+
+        let started = Instant::now();
+        let response = addon
+            .serve_growing(
+                &StreamDescriptor::SlskdGrowing {
+                    addon_id: addon.addon_id,
+                    batch_id,
+                    cache_key: Uuid::new_v4(),
+                    username: "peer".into(),
+                    filename: filename.into(),
+                    size: 40_960,
+                    required_rate: 10_240,
+                },
+                &http::HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "answering on the first chunk leaves the player with no buffer at \
+             all; the response must wait for the configured lead"
+        );
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.len(), 40_960);
+        server.abort();
     }
 
     #[tokio::test]
