@@ -844,7 +844,23 @@ impl SlskdAddon {
         // discovery window from playback when items are queued in advance.
         const COLLECTION_WINDOW: Duration = Duration::from_millis(750);
         const FINALIZE_WINDOW: Duration = Duration::from_millis(250);
-        let search_deadline = deadline.min(Instant::now() + COLLECTION_WINDOW);
+        // Measured against the live network, response arrival is bursty and
+        // 750 ms sits right at the knee: the same query can hold 0 responses at
+        // 750 ms and 43 at 3 s. Ending collection on the window alone therefore
+        // reported a well-seeded recording as unavailable at random, which is
+        // what made *some* songs fail while the rest played — and it did so
+        // with almost all of `acquire_timeout` (60 s in production) unspent.
+        // The title, artist and duration filters reject most of what peers
+        // offer, so a handful of responses is also routinely too thin to
+        // contain the recording at all. Keep collecting past the window while
+        // the sample is below this floor; a search that is already over it
+        // stops exactly as before, so the common case gains no latency.
+        const MIN_RESPONSE_SAMPLE: usize = 8;
+        const THIN_SAMPLE_EXTENSION: Duration = Duration::from_secs(4);
+        let started = Instant::now();
+        let search_deadline = deadline.min(started + COLLECTION_WINDOW);
+        let thin_sample_deadline =
+            deadline.min(started + COLLECTION_WINDOW + THIN_SAMPLE_EXTENSION);
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let state: SearchState = self
@@ -853,8 +869,13 @@ impl SlskdAddon {
             if state.is_complete() {
                 break;
             }
+            let collect_until = if state.response_count < MIN_RESPONSE_SAMPLE {
+                thin_sample_deadline
+            } else {
+                search_deadline
+            };
             if state.response_count >= RESPONSE_TARGET
-                || Instant::now() >= search_deadline
+                || Instant::now() >= collect_until
             {
                 // PUT stops collection but preserves the responses. DELETE here
                 // races slskd's response writer and can corrupt its search state.
@@ -909,7 +930,7 @@ impl SlskdAddon {
             return Vec::new();
         }
         let artist = artist
-            .map(normalize_music_identity)
+            .map(normalize_filename_identity)
             .filter(|value| !value.is_empty());
         let mut candidates: Vec<Candidate> = responses
             .iter()
@@ -2566,9 +2587,36 @@ fn core_search_title(title: &str) -> String {
         .to_string()
 }
 
+/// Normalize an identity for comparison against a *filename*.
+///
+/// Windows forbids `? * : " < > | \ /` in a path component, and most Soulseek
+/// clients run there, so a peer sharing "In the Flesh?" files it as
+/// `In the Flesh`, `In the Flesh-` or `In the Flesh_` — never with the `?`.
+/// Requiring the literal normalized title therefore made *every* copy of such a
+/// recording unmatchable, and the track was reported unavailable no matter how
+/// many peers offered it. Artists are hit the same way (`AC/DC` is shared as
+/// `AC-DC` or `ACDC`).
+///
+/// Drop those characters and the separators peers substitute for them from both
+/// sides of the comparison, so the needle and the haystack agree however the
+/// peer spelled it. Deleting rather than replacing is what makes the two
+/// conventions converge: `Sh*t`, `Sh-t`, `Sh_t` and `Sht` all become `sht`.
+/// This only widens a pre-filter — the duration claim here and the decode check
+/// after download still confirm identity.
+fn normalize_filename_identity(value: &str) -> String {
+    normalize_music_identity(value)
+        .replace(
+            ['?', '*', ':', '"', '<', '>', '|', '\\', '/', '-', '_'],
+            "",
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn music_title_variants(title: &str) -> Vec<String> {
-    let full = normalize_music_identity(title);
-    let core = normalize_music_identity(&core_search_title(title));
+    let full = normalize_filename_identity(title);
+    let core = normalize_filename_identity(&core_search_title(title));
     let mut titles = Vec::with_capacity(2);
     if !full.is_empty() {
         titles.push(full);
@@ -2592,7 +2640,7 @@ fn matches_recording_variants(
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(filename);
-    let basename = normalize_music_identity(
+    let basename = normalize_filename_identity(
         basename
             .rsplit_once('.')
             .map_or(basename, |(stem, _)| stem),
@@ -2604,7 +2652,7 @@ fn matches_recording_variants(
         return false;
     }
     match artist {
-        Some(artist) => normalize_music_identity(&filename.replace(['\\', '/'], " "))
+        Some(artist) => normalize_filename_identity(&filename.replace(['\\', '/'], " "))
             .contains(artist),
         None => true,
     }
@@ -3561,6 +3609,54 @@ mod tests {
             "Adele\\21\\03 Don\u{2019}t You Remember.flac",
             &normalize_music_identity("Don't You Remember"),
             Some("adele"),
+        ));
+    }
+
+    /// A title containing a character that is illegal in a filename used to be
+    /// unmatchable: no peer can share `In the Flesh?` under that name, so every
+    /// offer was rejected and the track was reported unavailable forever.
+    #[test]
+    fn filename_illegal_characters_in_a_title_still_match() {
+        let variants = music_title_variants("In the Flesh?");
+        // Peers drop the character, or substitute a separator for it.
+        for filename in [
+            "Pink Floyd\\The Wall\\01 - In the Flesh.flac",
+            "Pink Floyd\\The Wall\\01 In the Flesh-.flac",
+            "Pink Floyd\\The Wall\\1. In The Flesh_.flac",
+        ] {
+            assert!(
+                matches_recording_variants(filename, &variants, Some("pink floyd")),
+                "{filename} should match a title whose '?' cannot be filed"
+            );
+        }
+        // A different song on the same album must still be rejected.
+        assert!(!matches_recording_variants(
+            "Pink Floyd\\The Wall\\02 - The Thin Ice.flac",
+            &variants,
+            Some("pink floyd"),
+        ));
+    }
+
+    /// The substitution has to converge from both directions, and an artist
+    /// whose name carries a slash is filed the same inconsistent way.
+    #[test]
+    fn separator_substitutions_converge() {
+        let variants = music_title_variants("Pop Sh*t (feat. Pharrell)");
+        for filename in [
+            "Tyler\\05 - Pop Sh-t.flac",
+            "Tyler\\05 - Pop Sh_t.flac",
+            "Tyler\\05 - Pop Sht.flac",
+        ] {
+            assert!(
+                matches_recording_variants(filename, &variants, Some("tyler")),
+                "{filename} should match 'Pop Sh*t'"
+            );
+        }
+        assert_eq!(normalize_filename_identity("AC/DC"), "acdc");
+        assert!(matches_recording_variants(
+            "AC-DC\\Back in Black\\06 - Back in Black.flac",
+            &music_title_variants("Back in Black"),
+            Some(&normalize_filename_identity("AC/DC")),
         ));
     }
 
