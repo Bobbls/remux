@@ -352,6 +352,38 @@ fn number(cfg: &serde_json::Value, key: &str, default: i64) -> i64 {
 // slskd web API
 // ---------------------------------------------------------------------------
 
+/// slskd's own view of its Soulseek session, from `/application`.
+///
+/// The local API keeps answering perfectly while the *Soulseek* session is
+/// disconnected or still logging in, so this is the only way to tell "this
+/// recording has no peers" apart from "we are not on the network right now".
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplicationState {
+    #[serde(default)]
+    server: ServerSession,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ServerSession {
+    #[serde(default)]
+    state: String,
+}
+
+impl ServerSession {
+    /// slskd reports a comma-separated set, e.g. `Connected, LoggedIn` or the
+    /// useless-for-searching `Connected, LoggingIn`.
+    fn is_logged_in(&self) -> bool {
+        self.state
+            .split(',')
+            .any(|flag| {
+                flag.trim()
+                    .eq_ignore_ascii_case("LoggedIn")
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchState {
@@ -806,6 +838,52 @@ impl SlskdAddon {
 
     /// Collect a small candidate pool, ending early when preferred free-slot
     /// files are available. Reserve the rest of the budget for acquisition.
+    /// Wait for slskd's Soulseek session to be usable before searching.
+    ///
+    /// A search started while the session is down fails with "the server
+    /// connection must be connected and logged in" (slskd answers HTTP 409),
+    /// which reached the player as "this recording does not exist": the addon
+    /// reported no streams and the track was unavailable for a reason that had
+    /// nothing to do with the track. The session genuinely does drop — the
+    /// Soulseek server throttles a client that searches too hard and slskd then
+    /// reconnects with an escalating backoff — so this silently broke *all*
+    /// music for minutes at a time. Measured on 2026-10-11, 129 of that day's
+    /// 140 track failures fell inside the one hour that held 11 disconnects.
+    ///
+    /// A relogin is normally seconds, so wait briefly rather than failing at
+    /// once; if the session is still down, return an error so the addon is
+    /// recorded unhealthy instead of indistinguishably empty. A `/application`
+    /// read that itself fails is not treated as a verdict — fall through and let
+    /// the search attempt report the real problem.
+    async fn await_session(&self, deadline: Instant) -> Result<()> {
+        const SESSION_WAIT: Duration = Duration::from_secs(5);
+        let wait_until = deadline.min(Instant::now() + SESSION_WAIT);
+        let mut state = String::new();
+        loop {
+            match self
+                .get::<ApplicationState>("/application")
+                .await
+            {
+                Ok(application) => {
+                    if application
+                        .server
+                        .is_logged_in()
+                    {
+                        return Ok(());
+                    }
+                    state = application
+                        .server
+                        .state;
+                }
+                Err(_) => return Ok(()),
+            }
+            if Instant::now() >= wait_until {
+                anyhow::bail!("slskd is not logged in to Soulseek (state: {state})");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -2724,6 +2802,9 @@ impl StreamAddon for SlskdAddon {
                 .or_else(|| grandparent.clone());
             let query = media.track_search_query_from(grandparent.as_deref());
             let deadline = Instant::now() + self.acquire_timeout;
+            // Checked once here rather than inside `search`, which is raced.
+            self.await_session(deadline)
+                .await?;
             // Soulseek peers may index a filename without the artist tag (or
             // with different punctuation). Race a title-only search against
             // artist+title, while still requiring both identities in a result.
@@ -3658,6 +3739,70 @@ mod tests {
             &music_title_variants("Back in Black"),
             Some(&normalize_filename_identity("AC/DC")),
         ));
+    }
+
+    #[test]
+    fn a_logging_in_session_is_not_a_usable_one() {
+        let logged_in = |state: &str| {
+            ServerSession {
+                state: state.into(),
+            }
+            .is_logged_in()
+        };
+        assert!(logged_in("Connected, LoggedIn"));
+        assert!(logged_in("connected, loggedin"));
+        // The states that made every search fail with HTTP 409.
+        assert!(!logged_in("Connected, LoggingIn"));
+        assert!(!logged_in("Disconnected"));
+        assert!(!logged_in(""));
+    }
+
+    /// A down session must be reported as a failure, not as "no peers have it" —
+    /// otherwise a relogin window looks exactly like an unavailable recording.
+    #[tokio::test]
+    async fn a_down_soulseek_session_fails_instead_of_reporting_no_streams() {
+        use axum::{routing::get, Router};
+        let router = Router::new().route(
+            "/api/v0/application",
+            get(|| async { axum::Json(serde_json::json!({"server":{"state":"Connected, LoggingIn"}})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let mut addon = addon();
+        addon.base_url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .unwrap()
+        });
+        let error = addon
+            .await_session(Instant::now() + Duration::from_millis(300))
+            .await
+            .expect_err("a session that is still logging in must not look searchable");
+        assert!(
+            error
+                .to_string()
+                .contains("not logged in"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// slskd's own API being unreachable must not become a second failure mode:
+    /// fall through and let the search report the real problem.
+    #[tokio::test]
+    async fn an_unreadable_application_endpoint_does_not_block_a_search() {
+        let mut addon = addon();
+        addon.base_url = "http://127.0.0.1:1".into();
+        addon
+            .await_session(Instant::now() + Duration::from_millis(200))
+            .await
+            .expect("an unreadable /application must not fail the acquisition");
     }
 
     #[test]
