@@ -362,6 +362,10 @@ fn number(cfg: &serde_json::Value, key: &str, default: i64) -> i64 {
 struct ApplicationState {
     #[serde(default)]
     server: ServerSession,
+    /// slskd's own reconnect schedule. Lets a caller distinguish "down but a
+    /// retry is due in two seconds" from "down and nothing is going to fix it".
+    #[serde(default)]
+    connection_watchdog: WatchdogSession,
 }
 
 #[derive(Deserialize, Default)]
@@ -369,6 +373,20 @@ struct ApplicationState {
 struct ServerSession {
     #[serde(default)]
     state: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct WatchdogSession {
+    /// False both when the session is healthy and when it was deliberately
+    /// taken down (manual disconnect, kicked by another login). In the latter
+    /// case no amount of waiting helps.
+    #[serde(default)]
+    is_attempting_connection: bool,
+    /// When the next `ConnectAsync` is scheduled. Absent while an attempt is
+    /// actually in flight.
+    #[serde(default)]
+    next_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl ServerSession {
@@ -850,17 +868,34 @@ impl SlskdAddon {
     /// music for minutes at a time. Measured on 2026-10-11, 129 of that day's
     /// 140 track failures fell inside the one hour that held 11 disconnects.
     ///
-    /// A relogin is normally seconds, so wait briefly rather than failing at
-    /// once; if the session is still down, return an error so the addon is
-    /// recorded unhealthy instead of indistinguishably empty. A `/application`
-    /// read that itself fails is not treated as a verdict — fall through and let
-    /// the search attempt report the real problem.
+    /// A relogin is normally seconds, so wait rather than failing at once — but
+    /// wait against slskd's *own* reconnect schedule rather than a fixed window.
+    /// `/application` reports whether the watchdog is attempting a reconnect and
+    /// when the next attempt is due, which separates the three cases a fixed
+    /// wait conflates: a retry due imminently (wait for it), a retry due past
+    /// anything we can wait for (fail now), and nothing reconnecting at all
+    /// because the session was deliberately taken down (fail now). The old flat
+    /// 5 s wait was shorter than a backed-off retry interval, so it reliably
+    /// expired just before the attempt that would have fixed it.
+    ///
+    /// If the session is still down when the useful window closes, return an
+    /// error so the addon is recorded unhealthy instead of indistinguishably
+    /// empty. A `/application` read that itself fails is not treated as a
+    /// verdict — fall through and let the search attempt report the real
+    /// problem.
     async fn await_session(&self, deadline: Instant) -> Result<()> {
-        const SESSION_WAIT: Duration = Duration::from_secs(5);
-        let wait_until = deadline.min(Instant::now() + SESSION_WAIT);
+        /// Longest this will hold one request waiting for a relogin. The addon's
+        /// own budget is larger (60 s in production) and would otherwise let a
+        /// single track sit on a spinner for the whole of it.
+        const MAX_SESSION_WAIT: Duration = Duration::from_secs(25);
+        /// Allowance for the TCP connect plus the login handshake after a
+        /// scheduled attempt fires. Measured at ~8 s on a cold start here.
+        const LOGIN_GRACE: Duration = Duration::from_secs(10);
+
+        let ceiling = deadline.min(Instant::now() + MAX_SESSION_WAIT);
         let mut state = String::new();
         loop {
-            match self
+            let watchdog = match self
                 .get::<ApplicationState>("/application")
                 .await
             {
@@ -874,10 +909,44 @@ impl SlskdAddon {
                     state = application
                         .server
                         .state;
+                    application.connection_watchdog
                 }
+                // A `/application` read that itself fails is not a verdict about
+                // the session; let the search attempt report the real problem.
                 Err(_) => return Ok(()),
+            };
+
+            // Nothing is trying to reconnect: a manual disconnect, or a login
+            // kicked from elsewhere. Waiting cannot help, so report it now
+            // rather than spending the budget.
+            if !watchdog.is_attempting_connection {
+                anyhow::bail!(
+                    "slskd is not logged in to Soulseek and is not reconnecting (state: {state})"
+                );
             }
-            if Instant::now() >= wait_until {
+
+            // Wait only as long as slskd's own schedule says is useful. With the
+            // backoff capped at a minute a retry is usually due within seconds,
+            // but if the next attempt lands past what we can wait for, failing
+            // immediately is honest and lets the circuit breaker take over.
+            let now = Instant::now();
+            let usable_until = match watchdog.next_attempt_at {
+                Some(at) => {
+                    let until_attempt = (at - chrono::Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO);
+                    now + until_attempt + LOGIN_GRACE
+                }
+                // An attempt is in flight; give it the handshake allowance.
+                None => now + LOGIN_GRACE,
+            };
+            if usable_until > ceiling {
+                anyhow::bail!(
+                    "slskd is not logged in to Soulseek and its next attempt is too far out \
+                     (state: {state})"
+                );
+            }
+            if now >= ceiling {
                 anyhow::bail!("slskd is not logged in to Soulseek (state: {state})");
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3938,6 +4007,76 @@ mod tests {
             Some("Radiohead"),
         );
         assert_eq!(ranked.len(), 1);
+    }
+
+    /// `await_session` decides whether waiting can help from these three real
+    /// `/application` shapes, so a field rename upstream must fail here rather
+    /// than silently turning every reconnect window back into a hard failure.
+    #[test]
+    fn application_state_exposes_the_reconnect_schedule() {
+        let healthy: ApplicationState = serde_json::from_str(
+            r#"{"server":{"state":"Connected, LoggedIn","isLoggedIn":true},
+                "connectionWatchdog":{"isEnabled":false,"isAttemptingConnection":false}}"#,
+        )
+        .expect("healthy state");
+        assert!(
+            healthy
+                .server
+                .is_logged_in()
+        );
+
+        let scheduled: ApplicationState = serde_json::from_str(
+            r#"{"server":{"state":"Disconnected"},
+                "connectionWatchdog":{"isEnabled":true,"isAttemptingConnection":true,
+                "nextAttemptAt":"2026-10-16T04:05:06Z"}}"#,
+        )
+        .expect("scheduled retry");
+        assert!(
+            !scheduled
+                .server
+                .is_logged_in()
+        );
+        assert!(
+            scheduled
+                .connection_watchdog
+                .is_attempting_connection
+        );
+        assert!(
+            scheduled
+                .connection_watchdog
+                .next_attempt_at
+                .is_some()
+        );
+
+        // An attempt in flight reports no next time; a half-established login
+        // is still not usable for searching.
+        let in_flight: ApplicationState = serde_json::from_str(
+            r#"{"server":{"state":"Connected, LoggingIn"},
+                "connectionWatchdog":{"isEnabled":true,"isAttemptingConnection":true}}"#,
+        )
+        .expect("in-flight attempt");
+        assert!(
+            !in_flight
+                .server
+                .is_logged_in()
+        );
+        assert!(
+            in_flight
+                .connection_watchdog
+                .next_attempt_at
+                .is_none()
+        );
+
+        // A payload with no watchdog key at all must not fail to parse: that
+        // would turn a session check into a hard error on older slskd builds.
+        let legacy: ApplicationState =
+            serde_json::from_str(r#"{"server":{"state":"Disconnected"}}"#)
+                .expect("legacy payload");
+        assert!(
+            !legacy
+                .connection_watchdog
+                .is_attempting_connection
+        );
     }
 
     #[test]
