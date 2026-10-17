@@ -36,6 +36,10 @@ use crate::{
 static ACQUIRE_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
 static ACTIVE_ACQUISITIONS: LazyLock<tokio::sync::Mutex<HashMap<Uuid, StreamInfo>>> =
     LazyLock::new(Default::default);
+/// Unix seconds of the most recent Soulseek acquisition activity. Read only to
+/// decide when a deferred share scan may run, so a clock step is harmless.
+static LAST_ACQUISITION: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 type FailedCandidateKey = (Uuid, String, String);
 static FAILED_CANDIDATES: LazyLock<
     tokio::sync::Mutex<HashMap<FailedCandidateKey, Instant>>,
@@ -1931,11 +1935,43 @@ impl SlskdAddon {
         if let Some(parent) = source.parent() {
             let _ = tokio::fs::remove_dir(parent).await;
         }
+        Self::note_acquisition();
         if shared {
             self.queue_share_scan();
         }
         Ok(info)
     }
+
+    /// Note that a share scan is only worth deferring, never skipping: it exists
+    /// so *peers* can see what we just acquired. Nothing in the playback path
+    /// consults slskd's share index — a warm replay resolves from this addon's
+    /// own manifest in `cache_dir`, and the published file is picked up by the
+    /// opendal library addons — so holding the scan back costs seeding latency
+    /// and nothing else.
+    fn note_acquisition() {
+        LAST_ACQUISITION.store(unix_now(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Seconds with no acquisition before a deferred share scan may run.
+    ///
+    /// A full scan of this library takes **three to four minutes** (36k files,
+    /// measured 201-253 s across five runs), and while it runs slskd is too busy
+    /// to answer searches in time: the search window closes with too few
+    /// responses and the track resolves to nothing. With only the old 3 s
+    /// coalescing window, the *first* track of an album acquired from Soulseek
+    /// kicked off a scan that then broke the next several tracks — which is
+    /// precisely the "some songs fail" shape, and why the failures always came
+    /// in clusters. On 2026-10-16 a scan began at 10:27:12 and the three tracks
+    /// requested at 10:27:16 each died after the full 4.98 s discovery window.
+    ///
+    /// Five minutes is chosen to exceed a typical track, so the gap between two
+    /// consecutive tracks of an album is not mistaken for the end of listening.
+    /// Erring long is close to free — the only cost of deferring is that peers
+    /// see a newly acquired file later — whereas erring short reintroduces the
+    /// failure this exists to prevent. A scan still runs promptly once nothing
+    /// is being pulled, and `refresh_shares` separately waits out a scan that
+    /// slskd has already started on its own schedule.
+    const SCAN_QUIET_PERIOD: Duration = Duration::from_secs(300);
 
     fn queue_share_scan(&self) {
         static PENDING: std::sync::atomic::AtomicBool =
@@ -1950,6 +1986,9 @@ impl SlskdAddon {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                addon
+                    .await_scan_window()
+                    .await;
                 if !PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     RUNNING.store(false, std::sync::atomic::Ordering::Release);
                     if !PENDING.load(std::sync::atomic::Ordering::Acquire) {
@@ -1975,6 +2014,47 @@ impl SlskdAddon {
                 }
             }
         });
+    }
+
+    /// Whether a deferred share scan may start now.
+    ///
+    /// Split out from the waiting loop so the rule is testable without a clock:
+    /// a scan needs *both* no acquisition in flight and a full quiet period
+    /// since the last one, because either alone still lets a scan land in the
+    /// middle of an album.
+    fn scan_window_ready(idle_for: Duration, acquiring: bool) -> bool {
+        !acquiring && idle_for >= Self::SCAN_QUIET_PERIOD
+    }
+
+    /// Hold a queued share scan until the listener has stopped pulling tracks.
+    ///
+    /// Waits for `SCAN_QUIET_PERIOD` of no acquisitions *and* for no acquisition
+    /// to be in flight, re-arming whenever either becomes true again, so an
+    /// album played straight through produces one scan after it finishes rather
+    /// than one scan per track on top of the tracks still to come.
+    async fn await_scan_window(&self) {
+        loop {
+            let idle_for = Duration::from_secs(
+                unix_now()
+                    .saturating_sub(LAST_ACQUISITION.load(std::sync::atomic::Ordering::Acquire))
+                    .clamp(0, i64::from(u32::MAX)) as u64,
+            );
+            let acquiring = !ACTIVE_ACQUISITIONS
+                .lock()
+                .await
+                .is_empty();
+            if Self::scan_window_ready(idle_for, acquiring) {
+                return;
+            }
+            let remaining = Self::SCAN_QUIET_PERIOD
+                .checked_sub(idle_for)
+                .unwrap_or(Duration::ZERO);
+            debug!(
+                idle_secs = idle_for.as_secs(),
+                acquiring, "deferring slskd share scan while music is being acquired"
+            );
+            tokio::time::sleep(remaining.max(Duration::from_secs(5))).await;
+        }
     }
 
     async fn refresh_shares(&self) -> Result<()> {
@@ -2992,6 +3072,7 @@ impl StreamAddon for SlskdAddon {
                 probe_data: Some(probe),
                 ..Default::default()
             };
+            Self::note_acquisition();
             ACTIVE_ACQUISITIONS.lock().await.insert(key, info.clone());
             // Keep the winner guarded until the worker that owns its
             // cancellation is actually spawned: the acquisition budget can
@@ -4077,6 +4158,34 @@ mod tests {
                 .connection_watchdog
                 .is_attempting_connection
         );
+    }
+
+    /// A share scan starves slskd's search handling for three to four minutes,
+    /// so it must not start while a listener is still pulling tracks.
+    #[test]
+    fn a_share_scan_waits_for_acquisitions_to_stop() {
+        let quiet = SlskdAddon::SCAN_QUIET_PERIOD;
+
+        // Nothing happening for long enough: scan.
+        assert!(SlskdAddon::scan_window_ready(quiet, false));
+        assert!(SlskdAddon::scan_window_ready(
+            quiet + Duration::from_secs(60),
+            false
+        ));
+
+        // A transfer in flight blocks the scan however long the gap has been;
+        // this is the album-track-two case that used to break.
+        assert!(!SlskdAddon::scan_window_ready(
+            quiet + Duration::from_secs(600),
+            true
+        ));
+
+        // Idle but not for long enough: the next track is probably still coming.
+        assert!(!SlskdAddon::scan_window_ready(
+            quiet - Duration::from_secs(1),
+            false
+        ));
+        assert!(!SlskdAddon::scan_window_ready(Duration::ZERO, false));
     }
 
     #[test]
