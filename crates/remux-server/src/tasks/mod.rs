@@ -19,6 +19,7 @@ use remux_sdks::remux::TaskTriggerInfoType;
 use strum_macros::{Display, EnumString};
 
 mod catalog_import_shared;
+mod analyze_database;
 mod clean_transcode_folder;
 mod clear_cache;
 mod clear_image_cache;
@@ -40,6 +41,7 @@ mod series_sync;
 mod watch_history_backfill;
 
 pub use crate::common::ProgressReporter;
+use analyze_database::AnalyzeDatabaseTask;
 use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
 use clear_image_cache::ClearImageCacheTask;
@@ -393,6 +395,9 @@ impl TaskService {
             .await?;
         service
             .register_task(Arc::new(CleanTranscodeFolderTask))
+            .await?;
+        service
+            .register_task(Arc::new(AnalyzeDatabaseTask))
             .await?;
         service
             .register_task(Arc::new(RefreshLibraryTask))
