@@ -42,12 +42,48 @@ static LAST_ACQUISITION: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 type FailedCandidateKey = (Uuid, String, String);
 static FAILED_CANDIDATES: LazyLock<
-    tokio::sync::Mutex<HashMap<FailedCandidateKey, Instant>>,
+    tokio::sync::Mutex<HashMap<FailedCandidateKey, (Instant, FailedKind)>>,
 > = LazyLock::new(Default::default);
+
+/// Why a (recording, peer, file) triple is out of the running.
+///
+/// The distinction decides whether it may still be used as a last resort. A
+/// peer that refused or stalled might work on the next pass, so it is merely
+/// sorted last — a last resort still beats no music. A file that downloaded
+/// completely and then failed to decode will fail identically every time, so
+/// handing it to a player is a guaranteed dead track, not a fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedKind {
+    /// Refused, errored, or stalled — possibly transient.
+    Transient,
+    /// Arrived whole and did not decode.
+    Unusable,
+}
 /// How long a peer that rejected, errored, or stalled stays out of the running.
 /// Short enough that a peer which was merely offline comes back, long enough
 /// that the retry a player makes after a dead stream lands somewhere else.
 const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long a specific file at a specific peer stays out after it downloaded
+/// completely and then **failed the decode check**.
+///
+/// This is a different kind of failure from a refusal or a stall, and the
+/// 30-minute cooldown above treated them the same. A refusal is about the
+/// peer's state right now — busy, queueing, offline — so coming back to it
+/// shortly is correct. A file that arrived whole and does not decode is a
+/// durable property of *that file*: it will not decode next time either.
+///
+/// Observed: `Miss You (Bozubuck Remix)` failed verification against peer
+/// `dare204` on 2026-10-19 at 00:54, and a retry 68 minutes later — after the
+/// 30-minute TTL had lapsed — picked the same peer and the same file and
+/// failed identically, 46 ms after resolving. Meanwhile 33 other valid
+/// candidates from 16 distinct peers were on offer. A week is effectively "for
+/// the life of this process", which is the right horizon: the map is in memory,
+/// and the peer's reputation is recorded separately and does persist.
+///
+/// The key is (recording, peer, filename), so this bars only the one bad copy:
+/// the same peer may still serve other recordings, and other peers may still
+/// serve this one.
+const UNUSABLE_CANDIDATE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Readable bytes a racing peer must produce before it is given the client.
 /// Soulseek peers advertise a free slot and then queue, reject, or crawl, so an
@@ -789,28 +825,55 @@ impl SlskdAddon {
         let mut failed = FAILED_CANDIDATES
             .lock()
             .await;
-        failed.retain(|_, expires| *expires > now);
+        failed.retain(|_, (expires, _)| *expires > now);
         failed.insert(
             (key, username.to_owned(), filename.to_owned()),
-            now + FAILED_CANDIDATE_TTL,
+            (now + FAILED_CANDIDATE_TTL, FailedKind::Transient),
         );
     }
 
-    async fn candidate_is_failed(&self, key: Uuid, candidate: &Candidate) -> bool {
+    /// Bar one file at one peer for [`UNUSABLE_CANDIDATE_TTL`] after it
+    /// downloaded completely and failed verification.
+    async fn mark_candidate_unusable(&self, key: Uuid, username: &str, filename: &str) {
         let now = Instant::now();
         let mut failed = FAILED_CANDIDATES
             .lock()
             .await;
-        failed.retain(|_, expires| *expires > now);
-        failed.contains_key(&(
-            key,
-            candidate
-                .username
-                .clone(),
-            candidate
-                .filename
-                .clone(),
-        ))
+        failed.retain(|_, (expires, _)| *expires > now);
+        failed.insert(
+            (key, username.to_owned(), filename.to_owned()),
+            (now + UNUSABLE_CANDIDATE_TTL, FailedKind::Unusable),
+        );
+    }
+
+    /// How this candidate last failed for this recording, if it did.
+    async fn candidate_failure(
+        &self,
+        key: Uuid,
+        candidate: &Candidate,
+    ) -> Option<FailedKind> {
+        let now = Instant::now();
+        let mut failed = FAILED_CANDIDATES
+            .lock()
+            .await;
+        failed.retain(|_, (expires, _)| *expires > now);
+        failed
+            .get(&(
+                key,
+                candidate
+                    .username
+                    .clone(),
+                candidate
+                    .filename
+                    .clone(),
+            ))
+            .map(|(_, kind)| *kind)
+    }
+
+    async fn candidate_is_failed(&self, key: Uuid, candidate: &Candidate) -> bool {
+        self.candidate_failure(key, candidate)
+            .await
+            .is_some()
     }
 
     fn url(&self, path: &str) -> String {
@@ -1006,7 +1069,29 @@ impl SlskdAddon {
         // contain the recording at all. Keep collecting past the window while
         // the sample is below this floor; a search that is already over it
         // stops exactly as before, so the common case gains no latency.
-        const MIN_RESPONSE_SAMPLE: usize = 8;
+        // Counted in **responses**, which is not the same thing as usable
+        // offers, and that mismatch was the whole problem. The filters below
+        // reject most of what peers send: measured on a well-seeded track,
+        // 264 responses carried 4,244 files, of which 105 matched the title
+        // and **33** survived every filter — roughly one usable candidate per
+        // eight responses. A floor of 8 therefore stopped collection at about
+        // *one* candidate, and the instant the eighth response landed the
+        // window closed. A pool of one is a pool with no failover, on a
+        // network where 14.4% of transfers end Cancelled/Rejected/Errored, so
+        // a single bad peer meant the track simply failed — repeatably, since
+        // the same peer kept winning the race.
+        //
+        // Measured directly on `Miss You (Bozubuck Remix)`:
+        //   750 ms window  -> 1 response,  1 candidate,  1 peer
+        //   4.75 s window  -> 16 responses, 16 candidates, 16 peers
+        //
+        // 24 is chosen to clear ~3 candidates at that observed ratio, which is
+        // enough for the race and one failover. It costs nothing in the common
+        // case: `RESPONSE_TARGET` still ends collection the moment 32
+        // responses have arrived, which a popular track reaches in well under
+        // the window, and a thin search was already allowed to run to
+        // `THIN_SAMPLE_EXTENSION`.
+        const MIN_RESPONSE_SAMPLE: usize = 24;
         const THIN_SAMPLE_EXTENSION: Duration = Duration::from_secs(4);
         let started = Instant::now();
         let search_deadline = deadline.min(started + COLLECTION_WINDOW);
@@ -1083,23 +1168,43 @@ impl SlskdAddon {
         let artist = artist
             .map(normalize_filename_identity)
             .filter(|value| !value.is_empty());
-        let mut candidates: Vec<Candidate> = responses
+        let mut funnel = Funnel::default();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for response in responses {
+            for file in &response.files {
+                funnel.files += 1;
+                match self.candidate(response, file, media, &titles, artist.as_deref()) {
+                    Ok(candidate) => candidates.push(candidate),
+                    Err(reason) => funnel.reject(reason),
+                }
+            }
+        }
+        let peers: std::collections::HashSet<&str> = candidates
             .iter()
-            .flat_map(|response| {
-                response
-                    .files
-                    .iter()
-                    .filter_map(|file| {
-                        self.candidate(
-                            response,
-                            file,
-                            media,
-                            &titles,
-                            artist.as_deref(),
-                        )
-                    })
+            .map(|candidate| {
+                candidate
+                    .username
+                    .as_str()
             })
             .collect();
+        // One line per search, at info because a thin pool is the single most
+        // useful fact when a track "does not exist": a `candidates` of 0 or 1
+        // says the pool collapsed, and the reject counts say which filter ate
+        // it. `peers` matters separately — several offers from one peer are
+        // still no failover.
+        info!(
+            responses = responses.len(),
+            files = funnel.files,
+            candidates = candidates.len(),
+            peers = peers.len(),
+            rejected_unusable = funnel.unusable,
+            rejected_format = funnel.format,
+            rejected_bitrate = funnel.bitrate,
+            rejected_title = funnel.title,
+            rejected_duration = funnel.duration,
+            title = %media.title,
+            "Soulseek candidate funnel"
+        );
         candidates.sort_by_key(|candidate| {
             (
                 candidate.format_rank,
@@ -1113,6 +1218,15 @@ impl SlskdAddon {
         candidates
     }
 
+    /// Why an offered file was not usable.
+    ///
+    /// Tallied into one log line per search. Before this existed, a search that
+    /// found nothing logged nothing at all — `get_streams` returned
+    /// `Ok(vec![])` and the track simply read as "does not exist" — so every
+    /// investigation meant reimplementing this filter chain in Python against
+    /// the live slskd API to find out which filter had eaten the pool. Two
+    /// separate audits did exactly that. The counts make the funnel readable
+    /// from the log instead.
     fn candidate(
         &self,
         response: &SearchResponse,
@@ -1120,15 +1234,16 @@ impl SlskdAddon {
         media: &db::Media,
         titles: &[String],
         artist: Option<&str>,
-    ) -> Option<Candidate> {
+    ) -> std::result::Result<Candidate, Reject> {
         if file.is_locked || file.size <= 0 || file.size as u64 > self.max_bytes {
-            return None;
+            return Err(Reject::Unusable);
         }
-        let extension = extension_of(&file.filename)?;
+        let extension = extension_of(&file.filename).ok_or(Reject::Format)?;
         let format_rank = self
             .formats
             .iter()
-            .position(|format| *format == extension)?;
+            .position(|format| *format == extension)
+            .ok_or(Reject::Format)?;
 
         // A lossy file below the floor is worse than the local silence it would
         // replace, and it would also be cached forever.
@@ -1138,11 +1253,11 @@ impl SlskdAddon {
                 .bit_rate
                 .is_some_and(|rate| rate < self.min_bitrate)
         {
-            return None;
+            return Err(Reject::Bitrate);
         }
 
         if !matches_recording_variants(&file.filename, titles, artist) {
-            return None;
+            return Err(Reject::Title);
         }
 
         // The peer's own duration claim is free to check and rules out a remix,
@@ -1156,10 +1271,10 @@ impl SlskdAddon {
                 .filter(|value| *value > 0),
         ) && (expected - actual).abs() > 5
         {
-            return None;
+            return Err(Reject::Duration);
         }
 
-        Some(Candidate {
+        Ok(Candidate {
             username: response
                 .username
                 .clone(),
@@ -1447,6 +1562,17 @@ impl SlskdAddon {
 
             if let Some(index) = winner {
                 let attempt = attempts.remove(index);
+                // Which peer actually won, and how many were in the running.
+                // "Sending first" is what wins this race, and a peer serving a
+                // junk file sends immediately — so when a verification failure
+                // follows, this line is what shows whether there was anything
+                // to fail over to.
+                debug!(
+                    peer = %attempt.candidate.username,
+                    pool = candidates.len(),
+                    raced = attempts.len() + 1,
+                    "Soulseek peer won the race"
+                );
                 return Ok((attempt.id, attempt.candidate, attempt.guard));
             }
             if let Some((index, state)) = refused {
@@ -2841,6 +2967,44 @@ fn normalize_filename_identity(value: &str) -> String {
         .join(" ")
 }
 
+/// Stage at which an offered file was rejected. See `SlskdAddon::candidate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reject {
+    /// Locked, zero-sized, or larger than the configured ceiling.
+    Unusable,
+    /// Extension missing, unreadable, or not in the configured format list.
+    Format,
+    /// Lossy and below `min_bitrate`.
+    Bitrate,
+    /// Filename did not carry the recording's title (and artist, when known).
+    Title,
+    /// Peer's own duration claim was more than 5 s from the recording's.
+    Duration,
+}
+
+/// Per-search funnel, logged once so a thin candidate pool is diagnosable.
+#[derive(Debug, Default, Clone, Copy)]
+struct Funnel {
+    files: usize,
+    unusable: usize,
+    format: usize,
+    bitrate: usize,
+    title: usize,
+    duration: usize,
+}
+
+impl Funnel {
+    fn reject(&mut self, reason: Reject) {
+        match reason {
+            Reject::Unusable => self.unusable += 1,
+            Reject::Format => self.format += 1,
+            Reject::Bitrate => self.bitrate += 1,
+            Reject::Title => self.title += 1,
+            Reject::Duration => self.duration += 1,
+        }
+    }
+}
+
 fn music_title_variants(title: &str) -> Vec<String> {
     let full = normalize_filename_identity(title);
     let core = normalize_filename_identity(&core_search_title(title));
@@ -2999,12 +3163,25 @@ impl StreamAddon for SlskdAddon {
             // better than reporting the recording unavailable.
             let mut ranked = Vec::with_capacity(candidates.len());
             let mut demoted = Vec::new();
+            let mut unusable = 0usize;
             for option in &candidates {
-                if self.candidate_is_failed(key, option).await {
-                    demoted.push(option.clone());
-                } else {
-                    ranked.push(option.clone());
+                match self
+                    .candidate_failure(key, option)
+                    .await
+                {
+                    // Known not to decode. Handing this to a player is a
+                    // guaranteed dead track, so it is not a last resort.
+                    Some(FailedKind::Unusable) => unusable += 1,
+                    Some(FailedKind::Transient) => demoted.push(option.clone()),
+                    None => ranked.push(option.clone()),
                 }
+            }
+            if unusable > 0 {
+                debug!(
+                    unusable,
+                    usable = ranked.len() + demoted.len(),
+                    "dropped Soulseek copies that previously failed verification"
+                );
             }
             // Peer memory decides between equals. Soulseek usernames are other
             // people's machines: one that has delivered complete recordings
@@ -3101,7 +3278,11 @@ impl StreamAddon for SlskdAddon {
                         info!(item_id = %item_id, peer = %failed_candidate.0, "Soulseek track verified, cached, and shared");
                     }
                     Ok(Err(error)) => {
-                        addon.mark_candidate_failed(key, &failed_candidate.0, &failed_candidate.1).await;
+                        // Verification failed, so this exact copy is unusable
+                        // rather than merely unavailable — keep it out for much
+                        // longer than a refusal, or the next retry picks it
+                        // straight back up.
+                        addon.mark_candidate_unusable(key, &failed_candidate.0, &failed_candidate.1).await;
                         // A file that fails verification is as useless to us as
                         // a refusal, and says the same thing about the peer.
                         addon.record_peer(&failed_candidate.0, PeerOutcome::Refused).await;
@@ -4162,6 +4343,109 @@ mod tests {
 
     /// A share scan starves slskd's search handling for three to four minutes,
     /// so it must not start while a listener is still pulling tracks.
+    /// A refusal and a failed decode are different failures and must be
+    /// treated differently: the first peer might work next time, the second
+    /// never will.
+    #[tokio::test]
+    async fn a_copy_that_failed_to_decode_is_barred_far_longer_than_a_refusal() {
+        let addon = addon();
+        let key = Uuid::new_v4();
+        let refused = fixture_candidate("refused_peer", 10);
+        let mut undecodable = fixture_candidate("bad_file_peer", 10);
+        undecodable.filename = "artist\\album\\broken.flac".into();
+
+        addon
+            .mark_candidate_failed(key, &refused.username, &refused.filename)
+            .await;
+        addon
+            .mark_candidate_unusable(key, &undecodable.username, &undecodable.filename)
+            .await;
+
+        assert_eq!(
+            addon
+                .candidate_failure(key, &refused)
+                .await,
+            Some(FailedKind::Transient),
+            "a refusal stays a last resort"
+        );
+        assert_eq!(
+            addon
+                .candidate_failure(key, &undecodable)
+                .await,
+            Some(FailedKind::Unusable),
+            "a file that did not decode is not a last resort"
+        );
+        // The bar is per (recording, peer, file): the same peer offering a
+        // different file, and a different recording entirely, stay eligible.
+        let other_file = fixture_candidate("bad_file_peer", 10);
+        assert_eq!(
+            addon
+                .candidate_failure(key, &other_file)
+                .await,
+            None,
+            "only the one bad copy is barred, not the peer"
+        );
+        assert_eq!(
+            addon
+                .candidate_failure(Uuid::new_v4(), &undecodable)
+                .await,
+            None,
+            "another recording is unaffected"
+        );
+        assert!(
+            UNUSABLE_CANDIDATE_TTL > FAILED_CANDIDATE_TTL * 10,
+            "a retry must not outlive the bar the way it outlived the 30 minute one"
+        );
+    }
+
+    /// The funnel counts are the only way a thin candidate pool is visible in
+    /// the log, so each filter must report the stage it rejected at.
+    #[test]
+    fn rejected_offers_report_which_filter_removed_them() {
+        let addon = addon();
+        let media = track();
+        let titles = music_title_variants(&media.title);
+        let resp = response("peer", true, 0, 1, vec![]);
+
+        let reason = |f: SearchFile| {
+            addon
+                .candidate(&resp, &f, &media, &titles, Some("radiohead"))
+                .err()
+        };
+
+        // Wrong extension entirely.
+        assert_eq!(
+            reason(file("Radiohead\\Weird Fishes.txt", 1000, Some(321))),
+            Some(Reject::Format)
+        );
+        // Right name, duration far from the recording's 321 s.
+        assert_eq!(
+            reason(file("Radiohead\\Weird Fishes.flac", 1000, Some(120))),
+            Some(Reject::Duration)
+        );
+        // A different recording by the same artist.
+        assert_eq!(
+            reason(file("Radiohead\\Bodysnatchers.flac", 1000, Some(321))),
+            Some(Reject::Title)
+        );
+        // Locked files are unusable before any other check.
+        let mut locked = file("Radiohead\\Weird Fishes.flac", 1000, Some(321));
+        locked.is_locked = true;
+        assert_eq!(reason(locked), Some(Reject::Unusable));
+        // And a good offer still survives.
+        assert!(
+            addon
+                .candidate(
+                    &resp,
+                    &file("Radiohead\\Weird Fishes.flac", 1000, Some(321)),
+                    &media,
+                    &titles,
+                    Some("radiohead")
+                )
+                .is_ok()
+        );
+    }
+
     #[test]
     fn a_share_scan_waits_for_acquisitions_to_stop() {
         let quiet = SlskdAddon::SCAN_QUIET_PERIOD;
