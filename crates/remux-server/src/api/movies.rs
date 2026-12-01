@@ -3854,13 +3854,26 @@ async fn build_similar_categories(
         if items.is_empty() {
             continue;
         }
+        let translations = db::Translations::load(
+            db,
+            metadata_language,
+            items
+                .iter()
+                .chain([&baseline]),
+        )
+        .await;
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|m| api::db_media_to_item(m, false, &translations))
+            .collect();
         cats.push(api::RecommendationDto {
             category_id: Some(baseline.id),
             recommendation_type: rec_type,
             baseline_item_name: Some(
-                baseline
-                    .title
-                    .clone(),
+                translations
+                    .title(&baseline.id)
+                    .unwrap_or(&baseline.title)
+                    .to_string(),
             ),
             baseline_item_id: Some(baseline.id),
             items,

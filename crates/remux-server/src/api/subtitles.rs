@@ -5,6 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_anyhow::ApiResult as Result;
+use futures::future::{BoxFuture, FutureExt, Shared};
 use http::{Response, StatusCode};
 use remux_macros::get;
 use std::{
@@ -442,19 +443,178 @@ pub(crate) async fn extract_subtitle_to_cache(
         Uuid::new_v4()
     ));
 
-    // Return cached copy if it exists and is non-empty.
-    if cache_path.exists() {
-        let bytes = tokio::fs::read(&cache_path)
-            .await
-            .unwrap_or_default();
-        let content = String::from_utf8_lossy(&bytes);
-        if !content
+/// How long an extraction may run before it's killed and its partial output
+/// discarded. Only local files are ever extracted, so this is generous.
+const SUBTITLE_EXTRACTION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+/// A batch extraction's outcome, shared across every caller waiting on the
+/// same in-flight run. `anyhow::Error` isn't `Clone` (required for `Shared`,
+/// since every waiter gets a copy of the final output), hence `String`.
+type ExtractionOutcome = std::result::Result<(), String>;
+
+/// Process-wide single-flight registry, keyed by (item_id, media_source_id).
+/// A source is only ever read once concurrently — every subtitle stream on
+/// it is extracted together in one ffmpeg pass (see
+/// `extract_subtitles_to_cache`), so this only needs to be per-source, not
+/// per-stream.
+///
+/// Holds the in-flight extraction's `Shared` future rather than a plain
+/// mutex: the actual work runs in its own `tokio::spawn`'d task (see
+/// `ensure_subtitle_cached`), independent of whichever HTTP request
+/// triggered it. If that request's connection drops mid-extraction, only
+/// its own `.await` on the shared future is dropped — the spawned task
+/// keeps polling ffmpeg to completion regardless, so a client that gives up
+/// and retries doesn't restart a 30-minute remote extraction from zero
+/// every time (previously `cmd.kill_on_drop(true)` killed ffmpeg the moment
+/// the triggering request's future was dropped, since everything ran
+/// inline in that request's own task).
+///
+/// Entries remove themselves once the extraction completes (success or
+/// failure), so a later request retries fresh rather than replaying a
+/// stale error forever.
+static SUBTITLE_EXTRACTION_INFLIGHT: std::sync::LazyLock<
+    tokio::sync::Mutex<
+        std::collections::HashMap<
+            (Uuid, Uuid, Option<i64>),
+            Shared<BoxFuture<'static, ExtractionOutcome>>,
+        >,
+    >,
+> = std::sync::LazyLock::new(|| {
+    tokio::sync::Mutex::new(std::collections::HashMap::new())
+});
+
+/// Starts extracting `stream_index` (and every other extractable track on the
+/// source, in the same pass) in the background, so the subtitle request that
+/// follows PlaybackInfo finds the cache written or joins the running pass.
+pub(crate) fn prefetch_embedded_subtitles(
+    data_dir: std::path::PathBuf,
+    input_url: String,
+    probe: api::MediaSourceInfo,
+    item_id: Uuid,
+    media_source_id: Uuid,
+    stream_index: i64,
+    delivery_format: &str,
+) {
+    let cache_codec = subtitle_cache_codec(delivery_format);
+    tokio::spawn(async move {
+        if let Err(e) = ensure_subtitle_cached(
+            &data_dir,
+            &input_url,
+            &probe,
+            item_id,
+            media_source_id,
+            stream_index,
+            cache_codec,
+        )
+        .await
+        {
+            debug!(%item_id, stream_index, "subtitle prefetch failed: {e}");
+        }
+    });
+}
+
+/// Builds the list of every extractable (embedded, non-external, text)
+/// subtitle stream on `probe`, in container order, with the ffmpeg `-map`
+/// spec and cache codec(s) each one needs. Image/bitmap subtitles (PGS,
+/// DVD/DVB sub) are never included — ffmpeg can't convert them to a text
+/// codec, and one such stream in the same batch as text streams would fail
+/// the whole ffmpeg invocation (they're served on-the-fly instead, see the
+/// `is_binary` branch in `subtitles_stream_inner`).
+///
+/// Mirrors Jellyfin's own rule: a native ASS/SSA stream stays ASS
+/// (stream-copied) — decided per stream from its *own* codec, not whatever
+/// format a client happens to be asking for right now, since this batch also
+/// caches every other subtitle track on the source for later requests. A
+/// native-ASS stream additionally gets a plain SRT cache alongside its ASS
+/// one: VTT/SRT/JSON requests are always served from the SRT cache (see
+/// `subtitle_cache_codec`), and without it those requests would 404 against
+/// a stream that only ever produced a `.ass` file.
+///
+/// `requested` adds one extra output for a stream when the plan above doesn't
+/// already cover it — an `.ass` request for an SRT track is converted, like
+/// Jellyfin does, rather than left with no file to serve.
+fn extractable_subtitles(
+    probe: &api::MediaSourceInfo,
+    requested: Option<(i64, &api::SubtitleCodec)>,
+) -> Vec<ExtractableSubtitle> {
+    // ffmpeg's `0:s:N` stream specifier counts every embedded subtitle
+    // stream in the container, image ones included — so the ordinal has to
+    // be computed over *all* of them, in container order, not just the text
+    // ones we can actually extract. Skipping image streams from this list
+    // entirely would shift every later text stream's ordinal left, mapping
+    // it onto the wrong track whenever an image subtitle precedes it.
+    let mut embedded: Vec<&api::MediaStream> = probe
+        .media_streams
+        .iter()
+        .filter(|s| matches!(s.type_, api::MediaStreamType::Subtitle) && !s.is_external)
+        .collect();
+    embedded.sort_by_key(|s| s.index);
+    let video_size = probe
+        .media_streams
+        .iter()
+        .find(|s| matches!(s.type_, api::MediaStreamType::Video))
+        .and_then(|s| match (s.width, s.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        });
+    embedded
+        .into_iter()
+        .enumerate()
+        // Image subtitle: not extractable to text (see the module doc
+        // comment), but its ordinal slot is still accounted for above.
+        .filter(|(_, stream)| stream.is_text_subtitle_stream())
+        .flat_map(|(ordinal, stream)| {
+            let source_codec = stream
+                .codec
+                .as_deref();
+            let known_codec = is_known_text_codec(stream);
+            let output = |cache_codec: api::SubtitleCodec| ExtractableSubtitle {
+                stream_index: stream.index,
+                map_spec: format!("0:s:{ordinal}"),
+                ffmpeg_codec: subtitle_cache_ffmpeg_codec(&cache_codec, source_codec),
+                cache_codec,
+                known_codec,
+                ordinal,
+                canvas: video_size.filter(|_| {
+                    source_codec.is_some_and(|c| c.eq_ignore_ascii_case("mov_text"))
+                }),
+            };
+            let cache_codec = subtitle_cache_codec(source_codec.unwrap_or(""));
+            let mut outputs = vec![output(cache_codec.clone())];
+            if cache_codec == api::SubtitleCodec::Ass {
+                outputs.push(output(api::SubtitleCodec::Srt));
+            }
+            if let Some((index, codec)) = requested
+                && index == stream.index
+                && !outputs
+                    .iter()
+                    .any(|o| &o.cache_codec == codec)
+            {
+                outputs.push(output(codec.clone()));
+            }
+            outputs
+        })
+        .collect()
+}
+
+/// Whether `stream` has a recognized text subtitle codec.
+/// `is_text_subtitle_stream` also counts unknown/missing codecs as text,
+/// which ffmpeg may not be able to convert.
+fn is_known_text_codec(stream: &api::MediaStream) -> bool {
+    stream
+        .subtitle_codec()
+        .is_some_and(|c| c.is_text() && !matches!(c, api::SubtitleCodec::Other(_)))
+}
+
+/// A subtitle cache file counts as a hit only when it holds actual text.
+fn is_cached(path: &std::path::Path) -> bool {
+    std::fs::read(path).is_ok_and(|b| {
+        !String::from_utf8_lossy(&b)
             .trim()
             .is_empty()
-        {
-            return Ok(cache_path);
-        }
-    }
+    })
+}
 
     let _capacity = SUBTITLE_EXTRACTION_CAPACITY
         .acquire()
@@ -1226,7 +1386,7 @@ async fn pre_extract_all_subtitles_to_cache(
 )]
 pub async fn subtitles_stream(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    session: std::result::Result<auth::AuthSession, axum_anyhow::ApiError>,
     Path((item_id, media_source_id, stream_index, _start_ticks, format)): Path<(
         Uuid,
         Uuid,
@@ -1252,7 +1412,7 @@ pub async fn subtitles_stream(
 #[get("/videos/{item_id}/{media_source_id}/subtitles/{stream_index}/stream.{format}")]
 pub async fn subtitles_stream_tickless(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    session: std::result::Result<auth::AuthSession, axum_anyhow::ApiError>,
     Path((item_id, media_source_id, stream_index, format)): Path<(
         Uuid,
         Uuid,
@@ -1273,7 +1433,7 @@ pub async fn subtitles_stream_tickless(
 
 async fn subtitles_stream_inner(
     state: AppState,
-    session: auth::AuthSession,
+    session: std::result::Result<auth::AuthSession, axum_anyhow::ApiError>,
     item_id: Uuid,
     media_source_id: Uuid,
     stream_index: i64,
@@ -1294,7 +1454,7 @@ async fn subtitles_stream_inner(
         let source_media = crate::services::StreamService::lookup(
             &state.ctx,
             item_id,
-            Some(media_source_id),
+            Some(selected_id),
             None,
             Some(
                 session
@@ -1305,11 +1465,123 @@ async fn subtitles_stream_inner(
         .await
         .ok();
         if let Some(ref source) = source_media {
-            let embedded_indices: std::collections::HashSet<i64> = source
+            // The sidecar block sits before the add-on subtitles, as in
+            // PlaybackInfo, and was answered above.
+            let sidecars = match source
                 .probe_data
                 .as_ref()
-                .map(|p| {
-                    p.media_streams
+                .and_then(sidecar_block_start)
+            {
+                Some(start) => {
+                    let local = state
+                        .ctx
+                        .addons
+                        .fetch_local_subtitles(
+                            &mut item_media,
+                            &state.ctx,
+                            Some(
+                                session
+                                    .user
+                                    .id,
+                            ),
+                        )
+                        .await;
+                    let sidecars = local_sidecars(
+                        &local,
+                        source
+                            .stream_info
+                            .as_ref()
+                            .and_then(|info| {
+                                info.filename
+                                    .as_deref()
+                            }),
+                    );
+                    (start..start + sidecars.len() as i64)
+                        .zip(sidecars)
+                        .collect::<Vec<_>>()
+                }
+                None => Vec::new(),
+            };
+            let device_profile = crate::jellyfin_client::merge_device_profile_subtitles(
+                &session.device,
+                session
+                    .device
+                    .parsed_device_profile(),
+            );
+            let encoding_cfg = db::Settings::get_encoding_config(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+            .unwrap_or_default();
+            let subtitle_mode = encoding_cfg
+                .subtitle_mode
+                .unwrap_or_default();
+            let allow_subtitle_extraction = source
+                .allows_subtitle_extraction(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await;
+            let server_cfg = db::Settings::get_config_or_default(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await;
+            let sub_langs = server_cfg
+                .subtitle_languages
+                .clone()
+                .unwrap_or_default();
+            let dedup = SubtitleDedupSettings::from_config(&server_cfg);
+            // With dedup on, PlaybackInfo's embedded set depends on the add-on
+            // list, so it's needed up front; otherwise only for an external.
+            let mut subs = if dedup.enabled {
+                Some(
+                    crate::services::StreamService::subtitles_for_stream(
+                        &state.ctx,
+                        &mut item_media,
+                        source,
+                        true,
+                        Some(
+                            session
+                                .user
+                                .id,
+                        ),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            // Only the embedded streams PlaybackInfo kept, dropped by the same
+            // two steps in the same order: add-on externals are numbered after
+            // those, not after every probed stream.
+            let embedded_indices: std::collections::HashSet<i64> = source
+                .probe_data
+                .clone()
+                .map(|mut probe| {
+                    probe
+                        .media_streams
+                        .retain(|s| {
+                            crate::device_profile::keeps_embedded_subtitle(
+                                s,
+                                device_profile.as_ref(),
+                                allow_subtitle_extraction,
+                                subtitle_mode,
+                            )
+                        });
+                    if let Some(ref subs) = subs {
+                        drop_unsupported_embedded_subtitles_with_external_match(
+                            &mut probe,
+                            subs,
+                            device_profile.as_ref(),
+                        );
+                    }
+                    probe
+                        .media_streams
                         .iter()
                         .map(|s| s.index)
                         .collect()
@@ -1341,17 +1613,33 @@ async fn subtitles_stream_inner(
                         false,
                         Some(
                             session
-                                .user
-                                .id,
-                        ),
-                    )
-                    .await;
-                let source_info = api::MediaSourceInfo::from(source.clone());
-                let scored = scored_external_subtitles(
+                                .device
+                                .access_token
+                                .expose(),
+                            &device_profile,
+                            subtitle_mode,
+                            allow_subtitle_extraction,
+                        );
+                        probe
+                    });
+                let sidecar_subs: Vec<_> = sidecars
+                    .into_iter()
+                    .map(|(_, sub)| sub)
+                    .collect();
+                let subs = without_sidecars(&subs, &sidecar_subs);
+                let scored = filter_external_subtitles_for_source(
+                    &resolved_probe.unwrap_or_default(),
+                    source
+                        .stream_info
+                        .as_ref()
+                        .and_then(|info| {
+                            info.filename
+                                .as_deref()
+                        }),
                     &subs,
                     &sub_langs,
-                    &source_info.name,
-                    &source_info.path,
+                    device_profile.as_ref(),
+                    dedup,
                 );
                 if let Some(sub) = scored.get(i as usize) {
                     if let Some(ref descriptor) = sub.url {
@@ -1420,7 +1708,7 @@ async fn subtitles_stream_inner(
     let media = crate::services::StreamService::lookup(
         &state.ctx,
         item_id,
-        Some(media_source_id),
+        Some(selected_id),
         None,
         Some(
             session
@@ -1452,6 +1740,26 @@ async fn subtitles_stream_inner(
         })
         .context_not_found("media source has no URL")?;
 
+    // Defense in depth: a client can hit this endpoint directly with any
+    // stream_index, regardless of what delivery_method PlaybackInfo actually
+    // advertised (`apply_subtitle_delivery`'s upstream feasibility check).
+    // Never start an extraction — reading the whole remote file — for a
+    // remote source.
+    if !media
+        .allows_subtitle_extraction(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+    {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            "subtitle extraction is disabled for this source",
+        )
+            .into_response());
+    }
+
     let output_format = format.to_ascii_lowercase();
     let is_json = matches!(output_format.as_str(), "js" | "json");
     let (ffmpeg_format, content_type) = match output_format.as_str() {
@@ -1470,7 +1778,7 @@ async fn subtitles_stream_inner(
             let mut sub_indexes: Vec<i64> = probe
                 .media_streams
                 .iter()
-                .filter(|s| matches!(s.type_, Some(api::MediaStreamType::Subtitle)))
+                .filter(|s| matches!(s.type_, api::MediaStreamType::Subtitle))
                 .map(|s| s.index)
                 .collect();
             sub_indexes.sort_unstable();
@@ -1771,7 +2079,7 @@ pub(crate) use remux_sdks::remux::lang_to_two_letter;
 pub(crate) fn subtitle_path_hint(sub: &crate::addons::SubtitleInfo) -> &str {
     match &sub.url {
         Some(crate::stream::StreamDescriptor::Http { url, .. }) => url.as_str(),
-        Some(crate::stream::StreamDescriptor::Local(p)) => p
+        Some(crate::stream::StreamDescriptor::Local(path)) => path
             .to_str()
             .unwrap_or(""),
         Some(crate::stream::StreamDescriptor::Opendal { path, .. }) => path.as_str(),
@@ -1786,45 +2094,78 @@ pub(crate) fn descriptor_to_subtitle_url(sub: &crate::addons::SubtitleInfo) -> S
     }
 }
 
-fn score_sub_url(
-    sub: &crate::addons::SubtitleInfo,
-    source_name: &Option<String>,
-    source_path: &Option<String>,
-) -> i32 {
-    fn tokens(s: &str) -> std::collections::HashSet<String> {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|t| t.len() > 2)
-            .map(|t| t.to_lowercase())
-            .collect()
-    }
-    let hint = subtitle_path_hint(sub);
-    let sub_file = hint
-        .rsplit('/')
-        .next()
-        .unwrap_or(hint);
-    let sub_tok = tokens(sub_file);
-    let mut src_tok = tokens(
-        source_name
-            .as_deref()
-            .unwrap_or(""),
-    );
-    src_tok.extend(tokens(
-        source_path
-            .as_deref()
-            .unwrap_or(""),
-    ));
-    sub_tok
-        .intersection(&src_tok)
-        .count() as i32
+/// `ServerConfiguration.deduplicate_subtitle_tracks` /
+/// `max_external_subtitles_per_language`, resolved once per request so
+/// `append_external_subtitles` and the download endpoint's index
+/// reconstruction always agree on what was advertised.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubtitleDedupSettings {
+    /// When true: at most one subtitle per language, and a language already
+    /// covered by a supported embedded track gets no external entry at all.
+    /// When false: up to `max_external_per_language_when_disabled` external
+    /// candidates per language, regardless of embedded coverage.
+    pub enabled: bool,
+    pub max_external_per_language_when_disabled: i64,
 }
 
-/// Filter, score, sort, and deduplicate external subtitles for a single source.
-/// Returns the ordered list of subtitles that will be assigned stream indices.
-pub(crate) fn scored_external_subtitles<'a>(
+impl SubtitleDedupSettings {
+    pub(crate) fn from_config(cfg: &api::ServerConfiguration) -> Self {
+        Self {
+            enabled: cfg
+                .deduplicate_subtitle_tracks
+                .unwrap_or(true),
+            max_external_per_language_when_disabled: cfg
+                .max_external_subtitles_per_language
+                .unwrap_or(1),
+        }
+    }
+
+    fn max_external_per_language(&self) -> usize {
+        if self.enabled {
+            1
+        } else {
+            self.max_external_per_language_when_disabled
+                .max(0) as usize
+        }
+    }
+}
+
+/// Selects which of `subs` should actually be offered for `source`: ranked
+/// and capped per language (`select_external_subtitles`), then — with dedup
+/// on — anything a supported embedded track already covers is dropped
+/// entirely rather than offered as a redundant duplicate. With dedup off,
+/// every external candidate up to the configured cap is kept regardless of
+/// embedded coverage — the user asked to see everything.
+///
+/// Shared by `append_external_subtitles` (the item-level provider-addon
+/// list) and the per-source addon-attached list (Stremio's
+/// `Stream.subtitles[]`, folded into the sidecar mechanism in
+/// `api/playback.rs`) — both are "a list of candidate external subtitles
+/// for this specific source" and need the same language-cap/dedup
+/// treatment. Before this was shared, the per-source list bypassed both:
+/// an addon attaching dozens of languages put all of them in the menu.
+/// The release filename PlaybackInfo's probed source carries from its
+/// provider (used to prefer subtitles that match the release).
+pub(crate) fn provider_filename(source: &api::MediaSourceInfo) -> Option<&str> {
+    source
+        .remux
+        .as_ref()
+        .and_then(|remux| {
+            remux
+                .provider_info
+                .as_ref()
+        })
+        .and_then(|info| info.get("filename"))
+        .and_then(serde_json::Value::as_str)
+}
+
+pub(crate) fn filter_external_subtitles_for_source<'a>(
+    source: &api::MediaSourceInfo,
+    source_filename: Option<&str>,
     subs: &'a [crate::addons::SubtitleInfo],
     sub_langs: &[String],
-    source_name: &Option<String>,
-    source_path: &Option<String>,
+    device_profile: Option<&api::DeviceProfile>,
+    dedup: SubtitleDedupSettings,
 ) -> Vec<&'a crate::addons::SubtitleInfo> {
     let filtered: Vec<&crate::addons::SubtitleInfo> = if sub_langs.is_empty() {
         subs.iter()
@@ -1896,18 +2237,12 @@ pub(crate) async fn inject_external_subtitles(
     media_sources: &mut Vec<api::MediaSourceInfo>,
     item_id: Uuid,
     api_key: &str,
-    sub_langs: Vec<String>,
-    user_id: Option<uuid::Uuid>,
+    dedup: SubtitleDedupSettings,
 ) {
-    let subs = ctx
-        .addons
-        .fetch_subtitles(subtitle_media, &ctx.db, false, user_id)
-        .await;
-    if subs.is_empty() {
-        return;
-    }
-
     for source in media_sources.iter_mut() {
+        if !has_real_probe_data(source) {
+            continue;
+        }
         let next_idx = source
             .media_streams
             .iter()
@@ -1915,9 +2250,14 @@ pub(crate) async fn inject_external_subtitles(
             .max()
             .map_or(0, |m| m + 1);
 
-        let scored =
-            scored_external_subtitles(&subs, &sub_langs, &source.name, &source.path);
-
+        let scored = filter_external_subtitles_for_source(
+            source,
+            provider_filename(source),
+            subs,
+            sub_langs,
+            device_profile,
+            dedup,
+        );
         let wants_default = !sub_langs.is_empty()
             && source
                 .default_subtitle_stream_index
@@ -1933,8 +2273,19 @@ pub(crate) async fn inject_external_subtitles(
                 "/Videos/{item_id}/{source_id}/Subtitles/{idx}/0/Stream.vtt?ApiKey={api_key}",
                 source_id = source.id,
             ));
-            if wants_default && i == 0 {
-                stream.is_default = Some(true);
+            // Local sidecars outside the preferred languages stay listed but
+            // are never promoted to the default.
+            let in_preferred_language = sub_langs
+                .iter()
+                .any(|lang| {
+                    crate::subtitle_selection::normalized_language(Some(lang))
+                        == crate::subtitle_selection::normalized_language(
+                            sub.lang
+                                .as_deref(),
+                        )
+                });
+            if wants_default && i == 0 && in_preferred_language {
+                stream.is_default = true;
                 source.default_subtitle_stream_index = Some(next_idx);
             }
             source
@@ -1942,6 +2293,142 @@ pub(crate) async fn inject_external_subtitles(
                 .push(stream);
         }
     }
+}
+
+fn has_real_probe_data(source: &api::MediaSourceInfo) -> bool {
+    matches!(
+        source
+            .remux
+            .as_ref()
+            .and_then(|remux| remux.source),
+        Some(api::ProbeOrigin::Ffprobe | api::ProbeOrigin::RemuxDb)
+    ) && !source
+        .media_streams
+        .is_empty()
+}
+
+fn has_supported_embedded_subtitle(
+    source: &api::MediaSourceInfo,
+    external: &crate::addons::SubtitleInfo,
+    device_profile: Option<&api::DeviceProfile>,
+) -> bool {
+    let Some(profile) = device_profile else {
+        return false;
+    };
+    let external_language = crate::subtitle_selection::normalized_language(
+        external
+            .lang
+            .as_deref(),
+    );
+    if external_language == "und" || external_language.is_empty() {
+        return false;
+    }
+
+    source
+        .media_streams
+        .iter()
+        .any(|stream| {
+            if stream.type_ != api::MediaStreamType::Subtitle
+                || stream.is_external
+                || stream
+                    .delivery_method
+                    .as_ref()
+                    .is_some_and(|method| method != &api::SubtitleDeliveryMethod::Embed)
+                || stream.is_forced != external.is_forced
+                || stream.is_hearing_impaired != external.is_hi
+                || crate::subtitle_selection::normalized_language(
+                    stream
+                        .language
+                        .as_deref(),
+                ) != external_language
+            {
+                return false;
+            }
+            let Some(codec) = stream
+                .codec
+                .as_deref()
+            else {
+                return false;
+            };
+            profile
+                .subtitle_profiles
+                .iter()
+                .any(|supported| {
+                    supported.method == Some(api::SubtitleDeliveryMethod::Embed)
+                        && supported
+                            .format
+                            .as_deref()
+                            .is_some_and(|format| {
+                                crate::device_profile::subtitle_codec_matches_profile(
+                                    codec, format,
+                                )
+                            })
+                })
+        })
+}
+
+/// Drops embedded subtitle streams the device can't play embedded when a
+/// matching addon external subtitle already covers them (same language,
+/// forced flag, and hearing-impaired flag — the same "is this actually the
+/// same track" bar `has_supported_embedded_subtitle` already uses in the
+/// opposite direction).
+///
+/// Extracting an unsupported embedded subtitle on demand is a slow HTTP
+/// round trip against the source file (the download endpoint has to seek
+/// into it with ffmpeg) — there's no reason to offer that when a fast,
+/// already-fetched external copy exists.
+///
+/// Must run before `resolve_default_streams`/`compute_transcode_reasons` in
+/// playback.rs's per-source loop — those, not `apply_subtitle_delivery`, are
+/// what actually pick the default subtitle and decide whether a burn-in
+/// transcode is needed. Removing the stream from `media_streams` here is
+/// what keeps them from ever considering it; this function doesn't (and
+/// shouldn't need to) touch their logic.
+pub(crate) fn drop_unsupported_embedded_subtitles_with_external_match(
+    source: &mut api::MediaSourceInfo,
+    external_subtitles: &[crate::addons::SubtitleInfo],
+    device_profile: Option<&api::DeviceProfile>,
+) {
+    source
+        .media_streams
+        .retain(|stream| {
+            if stream.type_ != api::MediaStreamType::Subtitle || stream.is_external {
+                return true;
+            }
+            let Some(codec) = stream
+                .codec
+                .as_deref()
+                .and_then(|c| {
+                    c.parse::<crate::device_profile::SubtitleCodec>()
+                        .ok()
+                })
+            else {
+                return true;
+            };
+            if crate::device_profile::profile_embeds_subtitle_codec(
+                device_profile,
+                &codec,
+            ) {
+                // Would be Embed delivery anyway — free, keep it.
+                return true;
+            }
+            let stream_language = crate::subtitle_selection::normalized_language(
+                stream
+                    .language
+                    .as_deref(),
+            );
+            let has_replacement = external_subtitles
+                .iter()
+                .any(|ext| {
+                    ext.is_forced == stream.is_forced
+                        && ext.is_hi == stream.is_hearing_impaired
+                        && crate::subtitle_selection::normalized_language(
+                            ext.lang
+                                .as_deref(),
+                        ) == stream_language
+                });
+            !has_replacement
+        });
 }
 
 #[cfg(test)]
@@ -2000,6 +2487,11 @@ mod tests {
     use http::header::HeaderValue;
 
     use crate::integration_test::{auth_header_with_token, authenticated_server};
+
+    const DEDUP_ON: SubtitleDedupSettings = SubtitleDedupSettings {
+        enabled: true,
+        max_external_per_language_when_disabled: 1,
+    };
 
     /// Jellyfin's tickless subtitle route (`.../Subtitles/{index}/Stream.{format}`,
     /// no start-position-ticks segment) must dispatch to the same handler as the

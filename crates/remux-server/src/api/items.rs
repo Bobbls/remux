@@ -1,5 +1,10 @@
-use crate::services::{MediaResolveService, StreamService, image::ImageService};
-use anyhow::Context;
+use crate::{
+    ids::{ItemId, StreamGroupId, UserId},
+    services::{
+        MediaResolveService, StreamService, image::ImageService,
+        resolve::PlayableItemId,
+    },
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -7,23 +12,24 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use http::StatusCode;
-use itertools::Itertools;
 use remux_macros::{delete, get, patch, post, query};
 use remux_utils::merge_option;
 use serde::Deserialize;
-use tracing::{debug, error, info, trace, warn};
+use std::collections::HashMap;
+use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
 use crate::{
-    AppState, IntoApiError, OptionExt, ResultExt, api,
-    common::{IntoVec, TickUnit, ToRunTimeTicks},
+    AppState, OptionExt, ResultExt, api,
+    common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
+    device_profile::SourceRankingContext,
     errors::LogErr,
     sdks,
 };
 use axum_anyhow::ApiResult as Result;
-use chrono::{Datelike, Utc};
+use chrono::Utc;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 
@@ -32,6 +38,27 @@ use super::{mock_items, stub_json};
 pub struct ItemsQueryResult {
     pub items: Vec<api::BaseItemDto>,
     pub total_count: i64,
+    fields: Option<Vec<api::ItemFields>>,
+}
+
+impl ItemsQueryResult {
+    pub fn serialized_items(&self) -> Vec<serde_json::Value> {
+        serialize_item_list(
+            &self.items,
+            self.fields
+                .as_deref(),
+        )
+    }
+}
+
+pub fn serialize_item_list(
+    items: &[api::BaseItemDto],
+    fields: Option<&[api::ItemFields]>,
+) -> Vec<serde_json::Value> {
+    items
+        .iter()
+        .map(|item| item_to_list_value(item, fields))
+        .collect()
 }
 
 fn is_remote_search_enabled(
@@ -97,6 +124,10 @@ pub struct ItemsQueryResultBuilder {
     hide_sources: bool,
     /// Per-client override for CollectionType::Mixed. None = leave as Mixed.
     mixed_collection_type: Option<api::CollectionType>,
+    fields: Option<Vec<api::ItemFields>>,
+    /// Titles in the reader's language for raw items that have no stored
+    /// translation (remote stubs).
+    titles: HashMap<Uuid, String>,
 }
 
 impl ItemsQueryResultBuilder {
@@ -112,6 +143,8 @@ impl ItemsQueryResultBuilder {
             apply_permissions: false,
             hide_sources: false,
             mixed_collection_type: None,
+            fields: None,
+            titles: HashMap::new(),
         }
     }
 
@@ -127,6 +160,8 @@ impl ItemsQueryResultBuilder {
             apply_permissions: false,
             hide_sources: false,
             mixed_collection_type: None,
+            fields: None,
+            titles: HashMap::new(),
         }
     }
 
@@ -150,12 +185,49 @@ impl ItemsQueryResultBuilder {
         self
     }
 
-    pub fn build(self) -> ItemsQueryResult {
+    pub fn with_fields(mut self, fields: Option<Vec<api::ItemFields>>) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// Titles the reader sees for remote stubs, as a remote search gives them.
+    fn with_titles(mut self, titles: HashMap<Uuid, String>) -> Self {
+        self.titles = titles;
+        self
+    }
+
+    /// Raw items come out in the session user's metadata language.
+    pub async fn build(self, db: &sqlx::SqlitePool) -> ItemsQueryResult {
+        let fields = self
+            .fields
+            .as_deref();
+        let translations = match &self.items {
+            ItemsSource::Raw(media) => {
+                let translations = self
+                    .session
+                    .translations(db, media)
+                    .await;
+                if self
+                    .titles
+                    .is_empty()
+                {
+                    translations
+                } else {
+                    translations.with_titles(self.titles)
+                }
+            }
+            ItemsSource::Dtos(_) => db::Translations::none(),
+        };
         let mut items: Vec<api::BaseItemDto> = match self.items {
             ItemsSource::Raw(media) => media
                 .into_iter()
                 .map(|m| {
-                    let mut dto = api::db_media_to_item(m, self.hide_sources);
+                    let mut dto = api::db_media_to_item_for_list(
+                        m,
+                        self.hide_sources,
+                        fields,
+                        &translations,
+                    );
                     if self.apply_permissions {
                         apply_permissions(
                             &mut dto,
@@ -195,8 +267,44 @@ impl ItemsQueryResultBuilder {
         ItemsQueryResult {
             items,
             total_count: self.total_count,
+            fields: self.fields,
         }
     }
+}
+
+/// Lists include Jellyfin's basic fields by default, plus only the requested
+/// `ItemFields`. Detail endpoints continue to serialize the full DTO.
+fn item_to_list_value(
+    item: &api::BaseItemDto,
+    fields: Option<&[api::ItemFields]>,
+) -> serde_json::Value {
+    use api::ItemFields as F;
+    let includes = |field| fields.is_some_and(|fields| fields.contains(&field));
+    let mut value = serde_json::to_value(item).unwrap_or_default();
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+
+    for (field, names) in [
+        (F::ExternalUrls, &["ExternalUrls"][..]),
+        (F::Genres, &["Genres", "GenreItems"][..]),
+        (F::MediaSources, &["MediaSources"][..]),
+        (F::Overview, &["Overview"][..]),
+        (F::Path, &["Path"][..]),
+        (F::People, &["People"][..]),
+        (F::ProductionLocations, &["ProductionLocations"][..]),
+        (F::ProviderIds, &["ProviderIds"][..]),
+        (F::Studios, &["Studios"][..]),
+        (F::Taglines, &["Taglines"][..]),
+        (F::Tags, &["Tags"][..]),
+    ] {
+        if !includes(field) {
+            for name in names {
+                object.remove(*name);
+            }
+        }
+    }
+    value
 }
 
 /// `GET /api/danmu/{item_id}/raw` — danmu not supported; return 404 so clients don't get SPA HTML.
@@ -208,6 +316,145 @@ pub async fn get_danmu_raw(
     StatusCode::NOT_FOUND
 }
 
+/// Per-kind cap on how many remote/local search results to request — a plain
+/// `limit` is tuned for browsing a single kind, so a search fanning out
+/// across many kinds at once would otherwise ask each one for the full
+/// (typically page-sized) limit.
+fn kind_limit(kind: &db::MediaKind, limit: usize) -> usize {
+    match kind {
+        db::MediaKind::Track => limit.min(1000),
+        db::MediaKind::Artist | db::MediaKind::Album => limit.min(10),
+        db::MediaKind::Person => limit.min(20),
+        _ => limit,
+    }
+}
+
+/// Whether a search for `kind` may be dispatched to a remote addon, or must
+/// stay local-only.
+fn is_remote_enabled(cfg: &api::ServerConfiguration, kind: &db::MediaKind) -> bool {
+    match &cfg.search_remote_enabled {
+        // IPTV/EPG content (channels and their program listings) is always
+        // local-only: there's no remote addon concept of searching "for a
+        // program," and dispatching one wastes a round trip at best, errors
+        // at worst.
+        None => !matches!(kind, db::MediaKind::TvChannel | db::MediaKind::TvProgram),
+        Some(list) => list.contains(&kind.to_string()),
+    }
+}
+
+/// How well an item's title matches the search query, best first.
+///
+/// 0 = the title (or original title, or `server_title`, its title in the
+/// server language when the reader's differs) equals the query, 1 = it starts
+/// with the query, 2 = anything else. Comparison is case-insensitive on
+/// trimmed text.
+fn search_title_match_tier(
+    query: &str,
+    item: &api::BaseItemDto,
+    server_title: Option<&str>,
+) -> u8 {
+    let q = query
+        .trim()
+        .to_lowercase();
+    if q.is_empty() {
+        return 2;
+    }
+    let titles = [
+        item.name
+            .as_deref(),
+        item.original_title
+            .as_deref(),
+        server_title,
+    ];
+    let mut tier = 2;
+    for title in titles
+        .into_iter()
+        .flatten()
+    {
+        let t = title
+            .trim()
+            .to_lowercase();
+        if t == q {
+            return 0;
+        }
+        if t.starts_with(&q) {
+            tier = 1;
+        }
+    }
+    tier
+}
+
+/// Merge the per-kind remote search results into one relevance-ordered list.
+///
+/// Each input list is already in its addon's own order (TMDB ranks within a
+/// kind by popularity), so that order is kept. Items are grouped by title match
+/// tier — exact title, title starts with the query, everything else — and
+/// within a tier the kinds are interleaved round-robin. Appending the lists
+/// one kind after another put every movie before the first series, which hid
+/// an exact series match (e.g. "Columbo") behind a page of loosely matching
+/// movies. Each item comes with its server-language title, which also counts
+/// for its tier.
+fn rank_remote_search_results(
+    query: &str,
+    per_kind: Vec<Vec<(api::BaseItemDto, String)>>,
+) -> Vec<api::BaseItemDto> {
+    let mut tiers: [Vec<std::collections::VecDeque<api::BaseItemDto>>; 3] =
+        [vec![], vec![], vec![]];
+    for list in per_kind {
+        let mut buckets: [std::collections::VecDeque<api::BaseItemDto>; 3] =
+            [Default::default(), Default::default(), Default::default()];
+        for (item, server_title) in list {
+            let tier =
+                search_title_match_tier(query, &item, Some(&server_title)) as usize;
+            buckets[tier].push_back(item);
+        }
+        for (tier, bucket) in buckets
+            .into_iter()
+            .enumerate()
+        {
+            if !bucket.is_empty() {
+                tiers[tier].push(bucket);
+            }
+        }
+    }
+
+    let mut out = vec![];
+    for mut lists in tiers {
+        // Round-robin across kinds until every list in this tier is drained.
+        while !lists.is_empty() {
+            lists.retain_mut(|l| {
+                if let Some(item) = l.pop_front() {
+                    out.push(item);
+                }
+                !l.is_empty()
+            });
+        }
+    }
+    out
+}
+
+/// Episodes are navigated through their series and season containers rather
+/// than being useful top-level search results. Keep them out of every search
+/// path, including `local:` searches that bypass the remote-search fan-out.
+fn exclude_episodes_from_search(q: &mut api::GetItemsQuery) {
+    if q.search_term
+        .is_none()
+    {
+        return;
+    }
+
+    if let Some(include_types) = &mut q.include_item_types {
+        include_types.retain(|kind| *kind != api::MediaType::Episode);
+    }
+
+    let exclude_types = q
+        .exclude_item_types
+        .get_or_insert_with(Vec::new);
+    if !exclude_types.contains(&api::MediaType::Episode) {
+        exclude_types.push(api::MediaType::Episode);
+    }
+}
+
 /// Search results: singles/EPs belong under Tracks, not surfaced as Albums
 /// (Deezer `album_kind`). Applies to both live addon results and library hits.
 pub async fn get_items(
@@ -216,6 +463,7 @@ pub async fn get_items(
     mut q: api::GetItemsQuery,
     want_count: bool,
 ) -> Result<ItemsQueryResultBuilder> {
+    exclude_episodes_from_search(&mut q);
     if !want_count {
         q.enable_total_record_count = Some(false);
     }
@@ -274,7 +522,7 @@ pub async fn get_items(
             .db,
     )
     .await;
-    let show_ungrouped = server_config
+    let _show_ungrouped = server_config
         .stream_groups_show_ungrouped
         .unwrap_or(true);
 
@@ -384,13 +632,14 @@ pub async fn get_items(
                         .search(
                             k,
                             s,
-                            kind_limit(k, limit),
+                            kind_limit(k, fetch_limit),
                             &state.ctx,
                             Some(
                                 session
                                     .user
                                     .id,
                             ),
+                            metadata_language.as_ref(),
                         )
                 })
                 .collect();
@@ -423,7 +672,16 @@ pub async fn get_items(
                 .zip(remote_results)
             {
                 match result {
-                    Ok(results) => {
+                    Ok((results, titles)) => {
+                        let translations = db::Translations::load(
+                            &state
+                                .ctx
+                                .db,
+                            metadata_language.as_ref(),
+                            &results,
+                        )
+                        .await
+                        .with_titles(titles);
                         let items: Vec<_> = results
                             .into_iter()
                             .filter(|m| !m.is_single_or_ep_album())
@@ -464,6 +722,10 @@ pub async fn get_items(
                 session,
                 paged_items,
                 total_count,
+            )
+            .with_fields(
+                q.fields
+                    .clone(),
             ));
         }
     }
@@ -504,7 +766,11 @@ pub async fn get_items(
             let remaining = relations
                 .len()
                 .saturating_sub(start);
-            let slice = match q.limit {
+            // Jellyfin returns the whole playlist unless the client sets a limit.
+            let limit = q
+                .limit
+                .filter(|l| *l != api::DEFAULT_ITEMS_LIMIT);
+            let slice = match limit {
                 Some(limit) => {
                     &relations[start.min(relations.len())..]
                         [..(limit as usize).min(remaining)]
@@ -552,6 +818,10 @@ pub async fn get_items(
                     session,
                     result.records,
                     result.total_count as i64,
+                )
+                .with_fields(
+                    q.fields
+                        .clone(),
                 ));
             }
 
@@ -585,6 +855,10 @@ pub async fn get_items(
                     session,
                     result.records,
                     result.total_count as i64,
+                )
+                .with_fields(
+                    q.fields
+                        .clone(),
                 ));
             }
 
@@ -611,36 +885,22 @@ pub async fn get_items(
                     session,
                     result.records,
                     result.total_count as i64,
+                )
+                .with_fields(
+                    q.fields
+                        .clone(),
                 ));
             }
 
             // Smart collections: items float freely (no parent_id constraint).
             q.parent_id = None;
 
+            // (A smart collection of kind `Collection` is handled above.)
             let media_kind_filter = if let Some(kind) = parent
                 .collection_media_kind
-                .clone()
+                .as_ref()
             {
-                match kind {
-                    db::CollectionMediaKind::Movie => vec![db::MediaKind::Movie],
-                    db::CollectionMediaKind::Series => vec![db::MediaKind::Series],
-                    db::CollectionMediaKind::Mixed => {
-                        vec![db::MediaKind::Movie, db::MediaKind::Series]
-                    }
-                    db::CollectionMediaKind::Music => vec![
-                        db::MediaKind::Track,
-                        db::MediaKind::Album,
-                        db::MediaKind::Artist,
-                    ],
-                    db::CollectionMediaKind::Collection => {
-                        // Handled above — this branch is now unreachable for
-                        // smart collections with collection_media_kind='collection'.
-                        vec![db::MediaKind::Collection]
-                    }
-                    db::CollectionMediaKind::Playlist => {
-                        vec![db::MediaKind::Playlist]
-                    }
-                }
+                kind.media_kinds()
             } else {
                 vec![db::MediaKind::Movie, db::MediaKind::Series]
             };
@@ -662,7 +922,16 @@ pub async fn get_items(
                         .cloned()
                         .collect();
                     if intersection.is_empty() {
-                        vec![]
+                        // A library of episodes is listed whatever item types
+                        // the client asks for: a client browsing it as a TV
+                        // library asks for series, which would leave it empty.
+                        if parent.collection_media_kind
+                            == Some(db::CollectionMediaKind::Episode)
+                        {
+                            collection_types
+                        } else {
+                            vec![]
+                        }
                     } else {
                         intersection
                     }
@@ -703,7 +972,20 @@ pub async fn get_items(
                 None
             };
 
-            let result = db::Media::get_by_jellyfin_filter(
+            let lists_upcoming = smart_filter.is_some_and(|f| f.requires_upcoming());
+            // Soonest first, unless the collection or the client chose an order.
+            if lists_upcoming
+                && parent
+                    .collection_default_sort
+                    .as_ref()
+                    .is_none_or(|s| s.is_empty())
+                && client.is_default_sort(&q)
+            {
+                q.sort_by = Some(vec![api::ItemSortBy::DigitalReleaseDate]);
+                q.sort_order = Some(vec![api::SortOrder::Ascending]);
+            }
+
+            let mut result = db::Media::get_by_jellyfin_filter(
                 &state
                     .ctx
                     .db,
@@ -717,10 +999,31 @@ pub async fn get_items(
             )
             .await?;
 
+            if lists_upcoming {
+                let now = chrono::Utc::now().naive_utc();
+                for media in &mut result.records {
+                    if let Some(date) = media
+                        .digital_released_at
+                        .or(media.released_at)
+                    {
+                        media.title = format!(
+                            "{} · {}",
+                            media.title,
+                            // Calendar days: a time-of-day must not turn tomorrow into today.
+                            countdown_label((date.date() - now.date()).num_days())
+                        );
+                    }
+                }
+            }
+
             return Ok(ItemsQueryResultBuilder::with_items(
                 session,
                 result.records,
                 result.total_count as i64,
+            )
+            .with_fields(
+                q.fields
+                    .clone(),
             ));
         }
 
@@ -815,17 +1118,25 @@ pub async fn get_items(
 
     // handle details request
     if let Some(ids) = &q.ids {
-        if ids.len() == 1 {
+        if ids.len() == 1 && !q.strict_item_filters {
             let media = item(
                 state,
                 session.clone(),
                 ids[0],
                 q.fields
                     .as_deref(),
+                fields_want_sources(
+                    q.fields
+                        .as_deref(),
+                ),
             )
             .await?;
             if let Some(media) = media {
-                return Ok(ItemsQueryResultBuilder::with_dtos(session, vec![media], 1));
+                return Ok(ItemsQueryResultBuilder::with_dtos(session, vec![media], 1)
+                    .with_fields(
+                        q.fields
+                            .clone(),
+                    ));
             }
         }
     }
@@ -848,7 +1159,174 @@ pub async fn get_items(
         session,
         result.records,
         result.total_count as i64,
-    ))
+    )
+    .with_fields(
+        q.fields
+            .clone(),
+    )
+    .with_titles(remote_titles))
+}
+
+/// The person whose titles `q` lists, when it is a plain filmography request:
+/// one person, and otherwise only the kinds, paging, sort and display
+/// options. Any other parameter is a filter remote titles can't answer, so
+/// this is an allow-list: a filter added later is never answered by mistake.
+fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
+    let [person_id] = q
+        .person_ids
+        .as_deref()?
+    else {
+        return None;
+    };
+    let rest = api::GetItemsQuery {
+        person_ids: None,
+        include_item_types: None,
+        exclude_item_types: None,
+        user_id: None,
+        recursive: false,
+        start_index: None,
+        limit: None,
+        sort_by: None,
+        sort_order: None,
+        fields: None,
+        enable_images: None,
+        image_type_limit: None,
+        enable_image_types: None,
+        enable_user_data: None,
+        enable_total_record_count: None,
+        ..q.clone()
+    };
+    // What is set, leaving out empty lists (`Genres=`, serialized as "").
+    let set = |q: &api::GetItemsQuery| match serde_json::to_value(q) {
+        Ok(serde_json::Value::Object(map)) => Some(
+            map.into_iter()
+                .filter(|(_, v)| {
+                    !(v.is_null()
+                        || v.as_array()
+                            .is_some_and(|a| a.is_empty())
+                        || v.as_str()
+                            .is_some_and(str::is_empty))
+                })
+                .collect::<serde_json::Map<_, _>>(),
+        ),
+        _ => None,
+    };
+    // `promoted` and `strict_item_filters` are internal and not serialized.
+    let plain = rest
+        .promoted
+        .is_none()
+        && !rest.strict_item_filters
+        && set(&rest).is_some_and(|r| Some(r) == set(&api::GetItemsQuery::default()));
+    if !plain {
+        return None;
+    }
+    person_id
+        .parse()
+        .ok()
+}
+
+/// The person's credited titles that aren't stored, of the kinds `q` asks
+/// for, when the user and server allow remote search for those kinds, with
+/// their titles in the reader's language.
+async fn remote_person_credits(
+    state: &AppState,
+    session: &auth::AuthSession,
+    q: &api::GetItemsQuery,
+    cfg: &api::ServerConfiguration,
+    person_id: Uuid,
+) -> (Vec<db::Media>, HashMap<Uuid, String>) {
+    let user_remote_enabled = session
+        .user
+        .policy
+        .as_ref()
+        .map_or(true, |p| p.enable_remote_search);
+    if !user_remote_enabled {
+        return Default::default();
+    }
+    let wanted = |kind: &db::MediaKind| {
+        let t: api::MediaType = kind
+            .clone()
+            .into();
+        is_remote_enabled(cfg, kind)
+            && q.include_item_types
+                .as_ref()
+                .is_none_or(|i| i.is_empty() || i.contains(&t))
+            && !q
+                .exclude_item_types
+                .as_ref()
+                .is_some_and(|e| e.contains(&t))
+    };
+    if !wanted(&db::MediaKind::Movie) && !wanted(&db::MediaKind::Series) {
+        return Default::default();
+    }
+    let Ok(Some(person)) = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &person_id,
+    )
+    .await
+    else {
+        return Default::default();
+    };
+    if person.kind != db::MediaKind::Person {
+        return Default::default();
+    }
+    let language = session
+        .metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    let (mut credits, mut titles) = state
+        .ctx
+        .addons
+        .person_credits(
+            &person,
+            &state.ctx,
+            Some(
+                session
+                    .user
+                    .id,
+            ),
+            language.as_ref(),
+        )
+        .await;
+    credits.retain(|m| wanted(&m.kind));
+    titles.retain(|id, _| {
+        credits
+            .iter()
+            .any(|m| m.id == *id)
+    });
+    (credits, titles)
+}
+
+/// The part of `remote` that falls on this page when it is listed after
+/// `local_total` library titles, `local_on_page` of them on this page.
+fn remote_credits_page<T>(
+    remote: Vec<T>,
+    start: usize,
+    limit: Option<usize>,
+    local_total: usize,
+    local_on_page: usize,
+) -> impl Iterator<Item = T> {
+    let room = limit.map_or(usize::MAX, |l| l.saturating_sub(local_on_page));
+    remote
+        .into_iter()
+        .skip(start.saturating_sub(local_total))
+        .take(room)
+}
+
+/// How long until something comes out, for the name of an upcoming item.
+fn countdown_label(days: i64) -> String {
+    match days {
+        ..=0 => "today".to_string(),
+        1 => "tomorrow".to_string(),
+        2..=13 => format!("in {days} days"),
+        14..=59 => format!("in {} weeks", days / 7),
+        _ => format!("in {} months", days / 30),
+    }
 }
 
 #[get("/items/latest")]
@@ -924,8 +1402,13 @@ pub async fn items_flat(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
-    Ok(Json::<Vec<api::BaseItemDto>>(items.items))
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    Ok(Json(items.serialized_items()))
 }
 
 #[get("/items")]
@@ -934,21 +1417,49 @@ pub async fn items(
     session: auth::AuthSession,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    // Jellyfin lists the root (the user's views) when nothing narrows the query,
+    // instead of walking the whole library.
+    if !q.recursive
+        && q.parent_id
+            .is_none()
+        && q.ids
+            .is_none()
+        && q.search_term
+            .is_none()
+        && q.include_item_types
+            .is_none()
+        && q.media_types
+            .is_none()
+    {
+        return Ok(super::users::userviews(
+            State(state),
+            session,
+            Query(super::users::UserViewsQuery {
+                include_hidden: None,
+            }),
+        )
+        .await?
+        .into_response());
+    }
+
     //trace!(?q);
     let items = get_items(state.clone(), session.clone(), q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items: items.items,
-        total_record_count: items.total_count as i64,
-        start_index: q
-            .start_index
-            .unwrap_or_else(|| 0),
-        ..Default::default()
+    Ok(Json(serde_json::json!({
+        "Items": items.serialized_items(),
+        "TotalRecordCount": items.total_count,
+        "StartIndex": q.start_index.unwrap_or_default(),
     }))
+    .into_response())
 }
 
 /// Return the virtual root folder
@@ -970,8 +1481,8 @@ pub async fn items_root(
 #[get("/items/{id}/ancestors")]
 pub async fn items_ancestors(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path(id): Path<Uuid>,
+    session: auth::AuthSession,
+    PlayableItemId { id, .. }: PlayableItemId,
 ) -> Result<impl IntoResponse> {
     let ancestors = db::Media::get_ancestors(
         &state
@@ -980,10 +1491,18 @@ pub async fn items_ancestors(
         &id,
     )
     .await?;
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &ancestors,
+        )
+        .await;
     Ok(Json(
         ancestors
             .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
+            .map(|m| api::db_media_to_item(m, false, &translations))
             .collect::<Vec<_>>(),
     ))
 }
@@ -1013,7 +1532,7 @@ pub async fn delete_item(
 pub async fn refresh_item(
     State(state): State<AppState>,
     _session: auth::AdminSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, .. }: PlayableItemId,
     Query(q): Query<api::RefreshItemQuery>,
 ) -> Result<StatusCode> {
     let mut media = db::Media::get_by_id(
@@ -1045,15 +1564,14 @@ pub async fn refresh_item(
         // Invalidate the stream cache. The next request that hits this item
         // will re-fetch streams with the requesting user's addon scope.
         // Do NOT call refresh_streams here — this is an admin endpoint with no user context.
-        sqlx::query("UPDATE media SET streams_refreshed_at = NULL WHERE id = ?")
-            .bind(media.id)
-            .execute(
-                &state
-                    .ctx
-                    .db,
-            )
-            .await
-            .ok();
+        db::Media::invalidate_streams(
+            &state
+                .ctx
+                .db,
+            media.id,
+        )
+        .await
+        .ok();
 
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
@@ -1323,16 +1841,49 @@ pub async fn library_refresh(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Stubs — Jellyfin clients call these; we return empty lists so they don't 404
-
+/// The item's direct-URL trailers, each a playable `Trailer` item. Its
+/// YouTube trailers are `RemoteTrailers` on the item itself.
 #[get("/items/{id}/localtrailers")]
 pub async fn items_local_trailers(
-    _state: State<AppState>,
-    _session: auth::AuthSession,
-    _path: Path<Uuid>,
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    PlayableItemId { id, .. }: PlayableItemId,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(Vec::<api::BaseItemDto>::new()))
+    local_trailers_inner(state, session, id).await
 }
+
+pub(crate) async fn local_trailers_inner(
+    state: AppState,
+    session: auth::AuthSession,
+    id: Uuid,
+) -> Result<Json<Vec<api::BaseItemDto>>> {
+    let db = &state
+        .ctx
+        .db;
+    let owner = db::Media::get_by_id(db, &id).await?;
+    let visible = match &owner {
+        Some(owner) => {
+            !owner
+                .is_hidden_by_policy(db, &session.user)
+                .await?
+        }
+        None => false,
+    };
+    let owner = owner
+        .filter(|_| visible)
+        .context_not_found("not found")?;
+    let trailers = db::Media::trailer_rows(db, &owner.id).await?;
+    Ok(Json(
+        trailers
+            .into_iter()
+            .map(|trailer| {
+                api::db_media_to_item(trailer, false, &db::Translations::none())
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Stubs — Jellyfin clients call these; we return empty lists so they don't 404
 
 #[get("/items/{id}/specialfeatures")]
 pub async fn items_special_features(
@@ -1380,7 +1931,7 @@ pub async fn items_theme_songs(
 pub async fn items_intros(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, .. }: PlayableItemId,
 ) -> Result<impl IntoResponse> {
     crate::api::intro::get_intros_inner(state, session, id).await
 }
@@ -1404,7 +1955,7 @@ pub struct RemoteImagesQuery {
 pub async fn items_remote_images(
     State(state): State<AppState>,
     _session: auth::AuthSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, .. }: PlayableItemId,
     Query(q): Query<RemoteImagesQuery>,
 ) -> Result<impl IntoResponse> {
     let media = match db::Media::get_by_id(
@@ -1428,6 +1979,13 @@ pub async fn items_remote_images(
     let provider = q
         .provider
         .as_deref();
+    let requested_image_type = q
+        .kind
+        .as_deref()
+        .and_then(|kind| {
+            kind.parse::<api::ImageType>()
+                .ok()
+        });
     let mut images = Vec::new();
     let mut queried_providers = Vec::new();
 
@@ -1436,7 +1994,16 @@ pub async fn items_remote_images(
         match state
             .ctx
             .addons
-            .fetch_images(&media, &state.ctx)
+            .fetch_images(
+                &media,
+                &state.ctx,
+                crate::addons::ImageFetchOptions {
+                    image_type: requested_image_type,
+                    include_all_languages: q
+                        .include_all_languages
+                        .unwrap_or(false),
+                },
+            )
             .await
         {
             Ok(v) => images.extend(v),
@@ -1507,7 +2074,7 @@ pub async fn items_remote_images_providers(
 #[get("/items/counts")]
 pub async fn items_counts(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let (
         movie_count,
@@ -1592,8 +2159,59 @@ pub async fn item(
     session: auth::AuthSession,
     id: Uuid,
     fields: Option<&[api::ItemFields]>,
+    resolve_sources: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    item_for_user(state, session, id, fields, None).await
+    item_for_user(state, session, id, fields, None, resolve_sources).await
+}
+
+/// Query for the single-item routes (`/Items/{id}`, `/Users/{u}/Items/{id}`).
+/// Jellyfin ignores `Fields` there and always returns every field, including
+/// `MediaSources`, and clients rely on that. `RemuxSkipSources` is Remux's own
+/// opt-out, used by the web client's fast first fetch of a detail page, which
+/// loads the sources in a second request.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SingleItemQuery {
+    #[serde(rename = "RemuxSkipSources", default)]
+    pub remux_skip_sources: bool,
+}
+
+/// Whether a list request (`/Items?Ids=…`) asked for `MediaSources`. Unlike the
+/// single-item routes, list endpoints honour `Fields` in Jellyfin.
+fn fields_want_sources(fields: Option<&[api::ItemFields]>) -> bool {
+    fields
+        .map(|f| f.contains(&api::ItemFields::MediaSources))
+        .unwrap_or(true)
+}
+
+async fn rank_item_sources(
+    db: &sqlx::SqlitePool,
+    sources: &mut [db::Media],
+    ranking: SourceRankingContext<'_>,
+    user_cfg: &api::UserConfiguration,
+    server_metadata_language: Option<&str>,
+    original_language: Option<&str>,
+    remembered_audio: Option<i64>,
+    remembered_subtitle: Option<i64>,
+    remembered_languages: &remux_sdks::remux::RememberedLanguages,
+    include_groups: bool,
+) {
+    crate::services::StreamService::rank_media_sources_with_groups(
+        db,
+        sources,
+        ranking,
+        crate::services::DefaultStreamPrefs {
+            user_cfg,
+            server_metadata_language,
+            original_language,
+            requested_audio: None,
+            requested_subtitle: None,
+            remembered_audio,
+            remembered_subtitle,
+            remembered_languages,
+        },
+        include_groups,
+    )
+    .await;
 }
 
 async fn item_for_user(
@@ -1602,10 +2220,8 @@ async fn item_for_user(
     id: Uuid,
     fields: Option<&[api::ItemFields]>,
     target_user_id: Option<Uuid>,
+    want_streams: bool,
 ) -> Result<Option<api::BaseItemDto>> {
-    let want_streams = fields
-        .map(|f| f.contains(&api::ItemFields::MediaSources))
-        .unwrap_or(true);
     let server_config = db::Settings::get_config_or_default(
         &state
             .ctx
@@ -1622,15 +2238,10 @@ async fn item_for_user(
             StreamService::get_group_item(
                 &state
                     .ctx
-                    .store,
-                target_user_id.unwrap_or(
-                    session
-                        .user
-                        .id,
-                ),
-                m.id,
+                    .db,
+                id,
             )
-            .context_not_found("stream group not yet associated with an item")?
+            .await
         }
         Some(media) => media.id,
         None => return Ok(None),
@@ -1643,6 +2254,8 @@ async fn item_for_user(
             id: Some(vec![resolved_id]),
             include_user_state: true,
             include_child_count: true,
+            include_recursive_item_count: fields
+                .is_some_and(|f| f.contains(&api::ItemFields::RecursiveItemCount)),
             user_id: Some(
                 target_user_id.unwrap_or(
                     session
@@ -1658,18 +2271,84 @@ async fn item_for_user(
     .into_iter()
     .next()
     .context_not_found("item not found")?;
+    // A title hidden from the user's library must not open by id either.
+    if media
+        .is_hidden_by_policy(
+            &state
+                .ctx
+                .db,
+            &session.user,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
 
     let needs_streams = want_streams
         && matches!(
             media.kind,
             db::MediaKind::Movie | db::MediaKind::Episode | db::MediaKind::Track
         );
+    // Hoisted so both the ranking pass below and the real resolve_default_streams
+    // pass further down use the same user config — language defaults must apply
+    // even when the user has never saved a configuration (NULL for brand-new
+    // users), so the server's global metadata language is the fallback.
+    let user_cfg = session
+        .user
+        .configuration
+        .as_ref()
+        .map(|c| {
+            c.0.clone()
+        })
+        .unwrap_or_default();
+    let persisted_device_profile =
+        crate::jellyfin_client::merge_device_profile_subtitles(
+            &session.device,
+            session
+                .device
+                .parsed_device_profile(),
+        );
+    let ranking_ctx = SourceRankingContext {
+        mode: server_config
+            .sort_media_sources
+            .unwrap_or_default(),
+        device_profile: persisted_device_profile.as_ref(),
+        is_4k_capable: session
+            .device
+            .is_4k_capable
+            == Some(true),
+        subtitle_mode,
+        explicit_subtitle_index: None,
+        // MaxStaticBitrate is the most this device takes of a file as it is,
+        // which is what picking a version asks; the streaming cap is the
+        // transcode's.
+        max_bitrate: persisted_device_profile
+            .as_ref()
+            .and_then(|p| {
+                [
+                    p.max_streaming_bitrate,
+                    p.max_static_bitrate
+                        .filter(|b| *b > 0),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+            }),
+    };
+    let sort_groups = server_config
+        .stream_groups_auto_sort
+        .unwrap_or(false);
 
+    // Items detail itself never shows embedded or add-on subtitles (see the
+    // media_streams-stripping block below), but it still warms the
+    // segment cache in the background so the PlaybackInfo call that follows a
+    // few seconds later doesn't pay the cold-fetch cost.
     if needs_streams {
-        if media.kind == db::MediaKind::Movie || media.kind == db::MediaKind::Episode {
+        if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
         }
-        state
+        // Already logged; the item is served with whatever sources it has.
+        let _ = state
             .ctx
             .addons
             .refresh_streams(
@@ -1698,11 +2377,50 @@ async fn item_for_user(
                 .is_empty()
         })
         .cloned();
-    if want_streams && media.kind == db::MediaKind::Stream {
+    // Same language PlaybackInfo uses, so DefaultAudioStreamIndex agrees.
+    let original_language = if want_streams {
+        media
+            .inherited_original_language(
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+            .log_err("failed to load inherited original language")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    // A stream or trailer plays its own URL, so it is its own source.
+    if want_streams
+        && matches!(media.kind, db::MediaKind::Stream | db::MediaKind::Trailer)
+    {
         media.sources = Some(vec![media.clone()]);
     } else if want_streams
         && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
     {
+        if media
+            .stream_scope
+            .is_none()
+        {
+            media.stream_scope = Some(
+                state
+                    .ctx
+                    .addons
+                    .stream_scope(
+                        &state
+                            .ctx
+                            .db,
+                        Some(
+                            session
+                                .user
+                                .id,
+                        ),
+                    )
+                    .await,
+            );
+        }
         let raw = media
             .streams(
                 &state
@@ -1710,6 +2428,26 @@ async fn item_for_user(
                     .db,
             )
             .await?;
+        // Best first before grouping, so a group's representative (its first
+        // match) is its best stream for this device.
+        let mut raw = raw;
+        rank_item_sources(
+            &state
+                .ctx
+                .db,
+            &mut raw,
+            ranking_ctx,
+            &user_cfg,
+            server_config
+                .preferred_metadata_language
+                .as_deref(),
+            original_language.as_deref(),
+            remembered_audio,
+            remembered_subtitle,
+            &remembered_languages,
+            false,
+        )
+        .await;
         let grouped = db::StreamGroup::filter_sources(
             &state
                 .ctx
@@ -1729,11 +2467,13 @@ async fn item_for_user(
                     &state
                         .ctx
                         .store,
-                    session
-                        .user
-                        .id,
-                    gid,
-                    media.id,
+                    UserId(
+                        session
+                            .user
+                            .id,
+                    ),
+                    StreamGroupId(gid),
+                    ItemId(media.id),
                 );
             }
         }
@@ -1761,6 +2501,27 @@ async fn item_for_user(
             )
             .await?;
     } else if want_streams && media.kind == db::MediaKind::Track {
+        if media
+            .stream_scope
+            .is_none()
+        {
+            media.stream_scope = Some(
+                state
+                    .ctx
+                    .addons
+                    .stream_scope(
+                        &state
+                            .ctx
+                            .db,
+                        Some(
+                            session
+                                .user
+                                .id,
+                        ),
+                    )
+                    .await,
+            );
+        }
         let raw = media
             .streams(
                 &state
@@ -1768,6 +2529,26 @@ async fn item_for_user(
                     .db,
             )
             .await?;
+        // Best first before grouping, so a group's representative (its first
+        // match) is its best stream for this device.
+        let mut raw = raw;
+        rank_item_sources(
+            &state
+                .ctx
+                .db,
+            &mut raw,
+            ranking_ctx,
+            &user_cfg,
+            server_config
+                .preferred_metadata_language
+                .as_deref(),
+            original_language.as_deref(),
+            remembered_audio,
+            remembered_subtitle,
+            &remembered_languages,
+            false,
+        )
+        .await;
         let grouped = db::StreamGroup::filter_sources(
             &state
                 .ctx
@@ -1787,11 +2568,13 @@ async fn item_for_user(
                     &state
                         .ctx
                         .store,
-                    session
-                        .user
-                        .id,
-                    gid,
-                    media.id,
+                    UserId(
+                        session
+                            .user
+                            .id,
+                    ),
+                    StreamGroupId(gid),
+                    ItemId(media.id),
                 );
             }
         }
@@ -1827,7 +2610,15 @@ async fn item_for_user(
                 .db,
         )
         .await?;
-    let mut base_item = api::db_media_to_item(media.clone(), false);
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            [&media],
+        )
+        .await;
+    let mut base_item = api::db_media_to_item(media.clone(), false, &translations);
 
     // For *streaming* tracks, wrap the Source row(s) as HLS-transcoded MediaSources:
     // their CDN URLs are IP-locked to the server, so the client must go through the
@@ -1856,7 +2647,7 @@ async fn item_for_user(
             .sources
             .as_deref()
             .unwrap_or(&[]);
-        let mut media_streams: Vec<api::MediaStream> = sources
+        let media_streams: Vec<api::MediaStream> = sources
             .first()
             .and_then(|s| {
                 s.probe_data
@@ -1867,7 +2658,7 @@ async fn item_for_user(
                     .media_streams
                     .clone();
                 for s in &mut streams {
-                    if matches!(s.type_, Some(api::MediaStreamType::Subtitle)) {
+                    if matches!(s.type_, api::MediaStreamType::Subtitle) {
                         s.is_text_subtitle_stream = s.is_text_subtitle_stream();
                     }
                 }
@@ -1876,10 +2667,10 @@ async fn item_for_user(
             .unwrap_or_else(|| {
                 vec![api::MediaStream {
                     index: 0,
-                    type_: Some(api::MediaStreamType::Audio),
+                    type_: api::MediaStreamType::Audio,
                     codec: Some("aac".to_string()),
                     channels: Some(2),
-                    is_default: Some(true),
+                    is_default: true,
                     display_title: Some("Audio".to_string()),
                     ..Default::default()
                 }]
@@ -1977,39 +2768,6 @@ async fn item_for_user(
         base_item.can_download = Some(false);
     }
 
-    if want_streams {
-        // Language defaults must apply even when the user has never saved a
-        // configuration (configuration is NULL for brand-new users) — the server's
-        // global metadata language is the fallback for subtitle selection.
-        let cfg = session
-            .user
-            .configuration
-            .as_ref()
-            .map(|c| {
-                c.0.clone()
-            })
-            .unwrap_or_default();
-        if let Some(ref mut sources) = base_item.media_sources {
-            // Default audio/subtitle stream indexes are per-request API values
-            // (never persisted) — derive them here for the detail page.
-            for source in sources.iter_mut() {
-                source.resolve_default_streams(
-                    &cfg,
-                    server_config
-                        .preferred_metadata_language
-                        .as_deref(),
-                    media
-                        .original_language
-                        .as_deref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-    }
-
     apply_permissions(&mut base_item, &session.user);
     Ok(Some(base_item))
 }
@@ -2028,6 +2786,7 @@ pub async fn items_get(
     auth::TargetUser(target): auth::TargetUser,
     Path(id): Path<Uuid>,
     Query(q): Query<api::GetItemsQuery>,
+    Query(single): Query<SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
     return Ok(Json(
         item_for_user(
@@ -2037,6 +2796,7 @@ pub async fn items_get(
             q.fields
                 .as_deref(),
             Some(target.id),
+            !single.remux_skip_sources,
         )
         .await?
         .context_not_found("item not found")?,
@@ -2046,7 +2806,7 @@ pub async fn items_get(
 
 #[get("/items/suggestions")]
 pub async fn items_suggestions(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     //let b = state.tmdb.movie_popular_list().send().await.unwrap()
@@ -2077,15 +2837,17 @@ pub async fn persons(
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items: items.items,
-        total_record_count: items.total_count as i64,
-        start_index: q
-            .start_index
-            .unwrap_or(0),
-        ..Default::default()
-    }))
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    Ok(Json(serde_json::json!({
+        "Items": items.serialized_items(),
+        "TotalRecordCount": items.total_count,
+        "StartIndex": q.start_index.unwrap_or_default(),
+    })))
 }
 
 #[get("/items/filters")]
@@ -2131,7 +2893,7 @@ pub async fn items_filters(
 #[get("/library/mediafolders")]
 pub async fn library_mediafolders(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let items = db::Media::get_by_filter(
         &state
@@ -2146,7 +2908,7 @@ pub async fn library_mediafolders(
     .await?
     .records
     .into_iter()
-    .map(|x| api::db_media_to_item(x, false))
+    .map(|x| api::db_media_to_item(x, false, &db::Translations::none()))
     .collect::<Vec<_>>();
 
     let total = items.len() as i64;
@@ -2205,7 +2967,7 @@ fn media_to_virtual_folder(m: db::Media) -> api::VirtualFolderInfo {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct VirtualFolderRequest {
+pub struct VirtualFolderRequest {
     name: String,
     collection_type: Option<String>,
     collection_kind: Option<String>,
@@ -2216,7 +2978,7 @@ struct VirtualFolderRequest {
 #[post("/library/virtualfolders")]
 pub async fn create_virtual_folder(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Json(payload): Json<VirtualFolderRequest>,
 ) -> Result<Json<api::VirtualFolderInfo>> {
     let collection_media_kind = payload
@@ -2259,7 +3021,7 @@ pub async fn create_virtual_folder(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct UpdateVirtualFolderRequest {
+pub struct UpdateVirtualFolderRequest {
     id: uuid::Uuid,
     name: String,
     collection_type: Option<String>,
@@ -2269,10 +3031,10 @@ struct UpdateVirtualFolderRequest {
     sort_order: Option<i64>,
 }
 
-#[post("/library/virtualfolders/LibraryOptions")]
+#[post("/library/virtualfolders/libraryoptions")]
 pub async fn update_virtual_folder(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Json(payload): Json<UpdateVirtualFolderRequest>,
 ) -> Result<StatusCode> {
     let media = db::Media::get_by_id(
@@ -2339,14 +3101,14 @@ pub async fn update_virtual_folder(
 
 #[query]
 #[derive(Debug)]
-struct DeleteVirtualFolderQuery {
+pub struct DeleteVirtualFolderQuery {
     name: String,
 }
 
 #[delete("/library/virtualfolders")]
 pub async fn delete_virtual_folder(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Query(q): Query<DeleteVirtualFolderQuery>,
 ) -> Result<StatusCode> {
     let result = db::Media::get_by_filter(
@@ -2400,6 +3162,7 @@ fn parse_collection_type(s: &str) -> Option<db::CollectionMediaKind> {
     match s {
         "movies" => Some(db::CollectionMediaKind::Movie),
         "tvshows" => Some(db::CollectionMediaKind::Series),
+        "episodes" => Some(db::CollectionMediaKind::Episode),
         "mixed" => Some(db::CollectionMediaKind::Mixed),
         "music" => Some(db::CollectionMediaKind::Music),
         "collections" => Some(db::CollectionMediaKind::Collection),
@@ -2478,6 +3241,19 @@ pub async fn genres(
             limit: q.limit,
             offset: q.start_index,
             total_count: true,
+            include_child_count: want_item_counts,
+            include_relations: api::fields_include_relations(
+                q.fields
+                    .as_deref(),
+            ),
+            include_people: Some(api::fields_include_people(
+                q.fields
+                    .as_deref(),
+            )),
+            include_tags: Some(api::fields_include_tags(
+                q.fields
+                    .as_deref(),
+            )),
             genre_related_kinds,
             sort_by: q
                 .sort_by
@@ -2491,73 +3267,32 @@ pub async fn genres(
     )
     .await?;
 
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items: result
-            .records
-            .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
-            .collect(),
-        total_record_count: result.total_count as i64,
-        start_index: q
-            .start_index
-            .unwrap_or(0),
-        ..Default::default()
-    }))
-}
-
-#[get("/musicgenres")]
-pub async fn music_genres(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Query(q): Query<api::GetItemsQuery>,
-) -> Result<impl IntoResponse> {
-    let genre_related_kinds = if q
-        .parent_id
-        .is_some()
-    {
-        Some(vec![
-            db::MediaKind::Track,
-            db::MediaKind::Album,
-            db::MediaKind::Artist,
-        ])
-    } else {
-        None
-    };
-
-    let result = db::Media::get_by_filter(
-        &state
-            .ctx
-            .db,
-        &db::MediaFilter {
-            kind: Some(vec![db::MediaKind::MusicGenre]),
-            limit: q.limit,
-            offset: q.start_index,
-            total_count: true,
-            genre_related_kinds,
-            sort_by: q
-                .sort_by
-                .unwrap_or_default(),
-            sort_order: q
-                .sort_order
-                .unwrap_or_default(),
-            title_contains: q.search_term,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items: result
-            .records
-            .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
-            .collect(),
-        total_record_count: result.total_count as i64,
-        start_index: q
-            .start_index
-            .unwrap_or(0),
-        ..Default::default()
-    }))
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
+    let items = result
+        .records
+        .into_iter()
+        .map(|m| {
+            api::db_media_to_item_for_list(
+                m,
+                false,
+                q.fields
+                    .as_deref(),
+                &translations,
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({
+        "Items": serialize_item_list(&items, q.fields.as_deref()),
+        "TotalRecordCount": result.total_count,
+        "StartIndex": q.start_index.unwrap_or_default(),
+    })))
 }
 
 /// Jellyfin compatibility lookup for clients that address a music genre by name.
@@ -2597,7 +3332,7 @@ pub async fn music_genre_by_name(
 pub async fn items_metadata_editor(
     State(state): State<AppState>,
     _session: auth::AdminSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, .. }: PlayableItemId,
 ) -> Result<impl IntoResponse> {
     let item = db::Media::get_by_id(
         &state
@@ -2665,53 +3400,30 @@ pub async fn items_metadata_editor(
             .cmp(&b.display_name)
     });
 
-    let external_id_infos: Vec<api::ExternalIdInfo> = vec![
-        ("IMDb", "Imdb", None),
-        ("TheMovieDb", "Tmdb", Some("Movie")),
-        ("TheMovieDb", "TmdbCollection", Some("BoxSet")),
-        ("TheTVDB", "TvdbCollection", Some("BoxSet")),
-        ("TheTVDB Numerical", "Tvdb", Some("Movie")),
-        ("TheTVDB Slug", "TvdbSlug", Some("Movie")),
-    ]
-    .into_iter()
-    .map(|(name, key, type_)| api::ExternalIdInfo {
-        name: name.to_string(),
-        key: key.to_string(),
-        type_: type_.map(str::to_string),
-        url_format_string: None,
-    })
-    .collect();
+    let external_id_infos = external_id_infos_for_kind(item.kind);
 
-    let content_type_options: Vec<String> = vec![
-        db::MediaKind::Movie,
-        db::MediaKind::Series,
-        db::MediaKind::Season,
-        db::MediaKind::Episode,
-        db::MediaKind::Artist,
-        db::MediaKind::Album,
-        db::MediaKind::Track,
-        db::MediaKind::Playlist,
-    ]
-    .into_iter()
-    .map(|k| k.to_string())
-    .collect();
-
+    // Jellyfin only surfaces this when an item's containing library has no
+    // configured content type at all (e.g. a "Mixed content" library) or the
+    // item already has an explicit per-item override — it exists to resolve
+    // an ambiguity Jellyfin's own file scanner can hit ("is this a movie or
+    // an episode?"). Every `Media` row here already carries a definitively
+    // resolved `kind` from the moment it's imported, regardless of which
+    // addon produced it or how mixed that addon's source is, so this never
+    // applies — stays empty like it does for the overwhelming majority of
+    // real Jellyfin items too.
     Ok(Json(api::MetadataEditorInfo {
         parental_rating_options,
         countries,
         cultures,
         external_id_infos,
-        content_type: Some(
-            item.kind
-                .to_string(),
-        ),
-        content_type_options,
+        content_type: None,
+        content_type_options: vec![],
     }))
 }
 
 #[query]
 #[derive(Debug, Default)]
-struct GetSimilarItemsQuery {
+pub struct GetSimilarItemsQuery {
     pub user_id: Option<Uuid>,
     pub limit: Option<u32>,
     pub start_index: Option<u32>,
@@ -2722,7 +3434,7 @@ struct GetSimilarItemsQuery {
 pub async fn items_similar(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, .. }: PlayableItemId,
     Query(q): Query<GetSimilarItemsQuery>,
 ) -> Result<impl IntoResponse> {
     let limit = q
@@ -2738,15 +3450,18 @@ pub async fn items_similar(
             .ctx
             .db,
         &id,
+        &session.user,
         limit,
         offset,
     )
     .await?;
 
     if scored_ids.is_empty() {
-        return Ok(Json(api::BaseItemDtoQueryResult {
-            ..Default::default()
-        }));
+        return Ok(Json(serde_json::json!({
+            "Items": [],
+            "TotalRecordCount": total,
+            "StartIndex": offset,
+        })));
     }
 
     // Fetch full items in score order.
@@ -2774,32 +3489,44 @@ pub async fn items_similar(
         &filter,
     )
     .await?;
-
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     // Reorder results to match score order.
-    let score_map: std::collections::HashMap<Uuid, i64> = scored_ids
+    let rank: std::collections::HashMap<Uuid, usize> = scored_ids
         .into_iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id, i))
         .collect();
     let mut items: Vec<api::BaseItemDto> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| {
+            api::db_media_to_item_for_list(
+                m,
+                false,
+                q.fields
+                    .as_deref(),
+                &translations,
+            )
+        })
         .collect();
     items.sort_by_key(|item| {
-        let id = item.id;
-        std::cmp::Reverse(
-            score_map
-                .get(&id)
-                .copied()
-                .unwrap_or(0),
-        )
+        rank.get(&item.id)
+            .copied()
+            .unwrap_or(usize::MAX)
     });
 
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items,
-        total_record_count: total,
-        start_index: offset,
-        ..Default::default()
-    }))
+    Ok(Json(serde_json::json!({
+        "Items": serialize_item_list(&items, q.fields.as_deref()),
+        "TotalRecordCount": total,
+        "StartIndex": offset,
+    })))
 }
 
 #[get("/items/{id}/thememedia")]
@@ -2845,7 +3572,7 @@ struct UpdateItemPerson {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct UpdateItemRequest {
+pub struct UpdateItemRequest {
     name: Option<String>,
     overview: Option<String>,
     premiere_date: Option<chrono::DateTime<chrono::Utc>>,
@@ -2875,8 +3602,8 @@ struct UpdateItemRequest {
 #[post("/items/{id}")]
 pub async fn update_item(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
-    Path(id): Path<Uuid>,
+    session: auth::AdminSession,
+    PlayableItemId { id, .. }: PlayableItemId,
     Json(payload): Json<UpdateItemRequest>,
 ) -> Result<StatusCode> {
     let mut media = db::Media::get_by_id(
@@ -2887,11 +3614,45 @@ pub async fn update_item(
     )
     .await?
     .context_not_found("Item not found")?;
+    // Name and Overview are edited in the admin's own metadata language.
+    let editor_language = session
+        .metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
-    if let Some(name) = payload.name {
-        media.title = name;
+    if let Some(language) = &editor_language {
+        db::MediaTranslation::save_edit(
+            &state
+                .ctx
+                .db,
+            &media,
+            language,
+            payload
+                .name
+                .as_deref(),
+            payload
+                .overview
+                .as_deref(),
+        )
+        .await
+        .context_bad_request("Failed to save translation")?;
+    } else {
+        if let Some(name) = payload.name {
+            media.title = name;
+        }
+        if let Some(overview) = &payload.overview {
+            media.description = db::NonEmptyString::try_new(overview.clone()).ok();
+        }
     }
-    merge_option(&mut media.description, &payload.overview, true);
+    // An empty overview is the editor clearing it.
+    let clear_description = editor_language.is_none()
+        && payload
+            .overview
+            .as_deref()
+            .is_some_and(str::is_empty);
     if let Some(premiere_date) = payload.premiere_date {
         media.released_at = Some(premiere_date.naive_utc());
     } else if let Some(year) = payload.production_year {
@@ -2918,6 +3679,15 @@ pub async fn update_item(
         )
         .await
         .context_bad_request("Failed to save item")?;
+    if clear_description {
+        db::Media::clear_description(
+            &state
+                .ctx
+                .db,
+            &media.id,
+        )
+        .await?;
+    }
 
     if let Some(tags) = &payload.tags {
         set_tags(
@@ -2932,6 +3702,22 @@ pub async fn update_item(
     }
 
     if let Some(genres) = &payload.genres {
+        // The form posts back the genre names it showed, which for a
+        // translated admin are translations of existing genres.
+        let genres = match &editor_language {
+            Some(language) => db::MediaTranslation::server_genre_names(
+                &state
+                    .ctx
+                    .db,
+                id,
+                genres,
+                language,
+            )
+            .await
+            .context_bad_request("Failed to resolve genres")?,
+            None => genres.clone(),
+        };
+        let genres = &genres;
         db::MediaRelation::delete_by_right_kinds(
             &state
                 .ctx
@@ -2973,15 +3759,43 @@ pub async fn update_item(
     }
 
     if let Some(people) = &payload.people {
-        db::MediaRelation::delete_by_right_kinds(
-            &state
-                .ctx
-                .db,
-            id,
-            &[db::MediaKind::Person],
-        )
-        .await?;
+        let mut person_rels: Vec<db::MediaRelation> = Vec::new();
         if !people.is_empty() {
+            // A supplied Id must point at an existing person; otherwise the
+            // replace below would drop the old People for a bogus relation.
+            let supplied_ids: Vec<Uuid> = people
+                .iter()
+                .filter_map(|p| p.id)
+                .collect();
+            let mut known_ids = std::collections::HashSet::new();
+            for chunk in supplied_ids.chunks(50) {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "SELECT id FROM media WHERE kind = 'person' AND id IN (",
+                );
+                let mut sep = qb.separated(", ");
+                for pid in chunk {
+                    sep.push_bind(*pid);
+                }
+                qb.push(")");
+                let rows: Vec<Uuid> = qb
+                    .build_query_scalar()
+                    .fetch_all(
+                        &state
+                            .ctx
+                            .db,
+                    )
+                    .await
+                    .context_internal("Failed to look up people")?;
+                known_ids.extend(rows);
+            }
+            if let Some(bad) = supplied_ids
+                .iter()
+                .find(|pid| !known_ids.contains(*pid))
+            {
+                return Err(anyhow::anyhow!("{bad} is not a person"))
+                    .context_bad_request("People contains an Id that is not a person");
+            }
+
             // Resolve person IDs: prefer the Id supplied by the client (which the
             // client echoes back from our own response), then fall back to a name
             // lookup so we don't create a duplicate record and lose images.
@@ -3018,7 +3832,7 @@ pub async fn update_item(
                                     .db,
                             )
                             .await
-                            .unwrap_or_default();
+                            .context_internal("Failed to look up people")?;
                         for (pid, title) in rows {
                             map.insert(title.to_lowercase(), pid);
                         }
@@ -3027,7 +3841,6 @@ pub async fn update_item(
                 };
 
             let mut person_medias: Vec<db::Media> = Vec::new();
-            let mut person_rels: Vec<db::MediaRelation> = Vec::new();
             for (i, p) in people
                 .iter()
                 .enumerate()
@@ -3094,19 +3907,21 @@ pub async fn update_item(
                     &person_medias,
                 )
                 .await
-                .inspect_err(|e| warn!(error = %e, "failed to upsert person media"))
-                .ok();
+                .context_internal("Failed to save people")?;
             }
-            db::MediaRelation::upsert(
-                &state
-                    .ctx
-                    .db,
-                &person_rels,
-            )
-            .await
-            .inspect_err(|e| warn!(error = %e, "failed to upsert person relations"))
-            .ok();
         }
+        // Delete + insert in one transaction: dropping this request (client
+        // disconnect/timeout) or a failed insert keeps the old People.
+        db::MediaRelation::replace_by_right_kinds(
+            &state
+                .ctx
+                .db,
+            id,
+            &[db::MediaKind::Person],
+            &person_rels,
+        )
+        .await
+        .context_internal("Failed to update people")?;
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -3114,7 +3929,7 @@ pub async fn update_item(
 
 #[query]
 #[derive(Debug, Default)]
-struct ContentTypeQuery {
+pub struct ContentTypeQuery {
     content_type: Option<String>,
 }
 
@@ -3150,7 +3965,7 @@ pub async fn update_item_content_type(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct PatchItemRequest {
+pub struct PatchItemRequest {
     name: Option<String>,
     collection_type: Option<String>,
     collection_kind: Option<String>,
@@ -3163,12 +3978,13 @@ struct PatchItemRequest {
     latest_sort_digital: Option<bool>,
     collection_default_sort: Option<Vec<api::ItemSortBy>>,
     collection_default_sort_order: Option<Vec<api::SortOrder>>,
+    image_config: Option<sdks::remux::CollectionImageConfig>,
 }
 
 #[patch("/items/{id}")]
 pub async fn patch_item(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Path(id): Path<Uuid>,
     Json(payload): Json<PatchItemRequest>,
 ) -> Result<StatusCode> {
@@ -3194,6 +4010,35 @@ pub async fn patch_item(
                 "latest_auto_unplayed and latest_sort_digital are not valid for group containers"
             ))
             .context_bad_request("Latest settings cannot be applied to group containers");
+        }
+    }
+
+    // A collection's first image config keeps the cover it already has as
+    // the configurator's source; the invalidation below drops that Primary.
+    if payload
+        .image_config
+        .is_some()
+    {
+        if let Some(item) = db::Media::get_by_id(
+            &state
+                .ctx
+                .db,
+            &id,
+        )
+        .await?
+        {
+            ImageService::adopt_existing_cover(
+                &state
+                    .ctx
+                    .config
+                    .data_dir,
+                &item,
+                &state
+                    .ctx
+                    .db,
+            )
+            .await
+            .context_internal("failed to keep the existing collection image")?;
         }
     }
 
@@ -3257,6 +4102,10 @@ pub async fn patch_item(
         qb.push(", collection_default_sort_order = ")
             .push_bind(sqlx::types::Json(v));
     }
+    if let Some(ref cfg) = payload.image_config {
+        qb.push(", collection_image_config = ")
+            .push_bind(sqlx::types::Json(cfg));
+    }
 
     qb.push(" WHERE id = ")
         .push_bind(id);
@@ -3267,6 +4116,24 @@ pub async fn patch_item(
                 .db,
         )
         .await?;
+
+    // Invalidate cached generated image when image config changes.
+    if payload
+        .image_config
+        .is_some()
+    {
+        let _ = ImageService::invalidate_collection_image(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            id,
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    }
 
     if let Some(tags) = &payload.tags {
         set_tags(
@@ -3301,7 +4168,16 @@ pub async fn patch_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Background-warms the caches PlaybackInfo will hit right after this item is
+/// opened. Subtitles aren't warmed: they're fetched per release while the
+/// stream is probed, so there's nothing item-level to warm.
 fn warm_providers_cache(ctx: &crate::AppContext, media: &db::Media) {
+    // Live TV sources do not have intro markers or a parent metadata tree to
+    // warm. Avoid a pointless addon fan-out whenever
+    // a client opens a channel/program detail page.
+    if media.is_live() {
+        return;
+    }
     let mut media = media.clone();
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -3363,7 +4239,7 @@ fn segments_to_dtos(
 #[get("/mediasegments/{id}")]
 pub async fn media_segments(
     _session: auth::AuthSession,
-    Path(id): Path<Uuid>,
+    PlayableItemId { id, requested }: PlayableItemId,
     Query(q): Query<SegmentQuery>,
     State(state): State<crate::AppState>,
 ) -> Result<impl IntoResponse> {
@@ -3401,7 +4277,7 @@ pub async fn media_segments(
         .addons
         .fetch_segments(&media, &state.ctx, false)
         .await;
-    let dtos = segments_to_dtos(id, id, &segs, filter_ref);
+    let dtos = segments_to_dtos(requested, requested, &segs, filter_ref);
 
     let count = dtos.len();
     Ok(Json(serde_json::json!({
@@ -3426,6 +4302,123 @@ mod tests {
         db::{ExternalIds, MediaIdRaw, NonEmptyString},
         integration_test::{auth_header_with_token, authenticated_server},
     };
+
+    #[test]
+    fn remote_images_query_accepts_include_all_languages() {
+        let query: RemoteImagesQuery = serde_urlencoded::from_str(
+            "type=Primary&startIndex=0&limit=6&IncludeAllLanguages=true",
+        )
+        .unwrap();
+
+        assert_eq!(
+            query
+                .kind
+                .as_deref(),
+            Some("Primary")
+        );
+        assert_eq!(query.include_all_languages, Some(true));
+    }
+
+    /// An unscoped search (no explicit `IncludeItemTypes`) must consider IPTV
+    /// channels and their EPG program listings — otherwise they're silently
+    /// unsearchable outside an explicit type-filtered query (#474).
+    #[test]
+    fn default_requested_item_types_include_tv_channels_and_programs() {
+        let types = GetItemsQuery::default().get_requested_item_types();
+        assert!(types.contains(&MediaType::TvChannel));
+        assert!(types.contains(&MediaType::TvProgram));
+    }
+
+    /// IPTV/EPG content must never be dispatched to a remote addon search —
+    /// there's no remote-addon concept of "search for a program", and it
+    /// should always resolve from the local library instead (#474).
+    #[test]
+    fn tv_channel_and_program_search_is_never_remote_by_default() {
+        let cfg = ServerConfiguration::default();
+        assert!(!is_remote_enabled(&cfg, &db::MediaKind::TvChannel));
+        assert!(!is_remote_enabled(&cfg, &db::MediaKind::TvProgram));
+        // Sanity check the function isn't just always false.
+        assert!(is_remote_enabled(&cfg, &db::MediaKind::Movie));
+    }
+
+    #[test]
+    fn search_excludes_episodes_without_changing_non_search_queries() {
+        let mut search = GetItemsQuery {
+            search_term: Some("term".to_string()),
+            include_item_types: Some(vec![MediaType::Movie, MediaType::Episode]),
+            ..Default::default()
+        };
+
+        exclude_episodes_from_search(&mut search);
+
+        assert_eq!(search.include_item_types, Some(vec![MediaType::Movie]));
+        assert_eq!(search.exclude_item_types, Some(vec![MediaType::Episode]));
+
+        let mut browse = GetItemsQuery {
+            include_item_types: Some(vec![MediaType::Episode]),
+            ..Default::default()
+        };
+        exclude_episodes_from_search(&mut browse);
+        assert_eq!(browse.include_item_types, Some(vec![MediaType::Episode]));
+        assert_eq!(browse.exclude_item_types, None);
+    }
+
+    #[test]
+    fn external_id_infos_tailored_to_movie() {
+        let infos = external_id_infos_for_kind(db::MediaKind::Movie);
+        let keys: Vec<&str> = infos
+            .iter()
+            .map(|i| {
+                i.key
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(keys, vec!["Imdb", "Tmdb", "Tvdb"]);
+        assert_eq!(
+            infos
+                .iter()
+                .find(|i| i.key == "Tmdb")
+                .unwrap()
+                .type_,
+            Some("Movie".to_string())
+        );
+        assert_eq!(
+            infos
+                .iter()
+                .find(|i| i.key == "Imdb")
+                .unwrap()
+                .type_,
+            None
+        );
+    }
+
+    #[test]
+    fn external_id_infos_tailored_to_person() {
+        let infos = external_id_infos_for_kind(db::MediaKind::Person);
+        assert_eq!(
+            infos
+                .iter()
+                .find(|i| i.key == "Tvdb")
+                .unwrap()
+                .type_,
+            Some("Person".to_string())
+        );
+    }
+
+    #[test]
+    fn external_id_infos_empty_for_collection() {
+        // TmdbAddon::supports (and every other meta addon) never fetches
+        // for MediaKind::Collection, so a BoxSet's tmdb/tvdb id would be a
+        // dead-end field with no downstream effect.
+        assert!(external_id_infos_for_kind(db::MediaKind::Collection).is_empty());
+    }
+
+    #[test]
+    fn external_id_infos_empty_for_unsupported_kinds() {
+        assert!(external_id_infos_for_kind(db::MediaKind::Track).is_empty());
+        assert!(external_id_infos_for_kind(db::MediaKind::Album).is_empty());
+        assert!(external_id_infos_for_kind(db::MediaKind::Artist).is_empty());
+    }
 
     async fn get_user_id(server: &axum_test::TestServer, auth: &str) -> String {
         let response: serde_json::Value = server
@@ -4067,6 +5060,607 @@ mod tests {
         assert_eq!(body["IsFolder"], true);
     }
 
+    // Regression #425: a promoted collection-of-collections with no
+    // sub-collections at all yet (just created) must still show — #414 only
+    // meant to hide a group container whose *existing* children are all
+    // empty, not one that hasn't been populated yet.
+    #[tokio::test]
+    async fn userviews_keeps_freshly_promoted_group_container_with_no_children_yet() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let mut group = db::Media {
+            title: "Fresh group".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            promoted: true,
+            ..Default::default()
+        };
+        group
+            .save(db)
+            .await
+            .unwrap();
+
+        let body: serde_json::Value = server
+            .get("/userviews")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let group_id = group
+            .id
+            .to_string()
+            .replace('-', "");
+
+        assert!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["Id"].as_str() == Some(group_id.as_str())),
+            "a group container with no sub-collections yet must still appear in /UserViews; got: {body}"
+        );
+    }
+
+    // Like Jellyfin, a bare /Items lists the root (the user's views), not the library.
+    #[tokio::test]
+    async fn bare_items_lists_user_views_unless_recursive() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let mut group = db::Media {
+            title: "Root view".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            promoted: true,
+            ..Default::default()
+        };
+        group
+            .save(db)
+            .await
+            .unwrap();
+        let (id, external_ids) =
+            make_content_ids(db::MediaKind::Movie, "tt-bare-items");
+        let mut movie = db::Media {
+            id,
+            title: "Some movie".to_string(),
+            kind: db::MediaKind::Movie,
+            external_ids,
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let names = |body: &serde_json::Value| -> Vec<String> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        };
+        let get = |path: &'static str| {
+            let req = server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                );
+            async move {
+                req.await
+                    .json::<serde_json::Value>()
+            }
+        };
+
+        let bare = names(&get("/items").await);
+        assert!(bare.contains(&"Root view".to_string()), "got: {bare:?}");
+        assert!(!bare.contains(&"Some movie".to_string()), "got: {bare:?}");
+
+        let recursive = names(&get("/items?recursive=true").await);
+        assert!(
+            recursive.contains(&"Some movie".to_string()),
+            "got: {recursive:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn item_lists_only_serialize_requested_extended_fields() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let (id, external_ids) =
+            make_content_ids(db::MediaKind::Movie, "tt-fields-test");
+        let mut movie = db::Media {
+            id,
+            title: "Fields test movie".to_string(),
+            kind: db::MediaKind::Movie,
+            description: db::NonEmptyString::try_new("A test overview").ok(),
+            released_at: Some(Utc::now().naive_utc()),
+            external_ids,
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut person = db::Media {
+            title: "Fields test person".to_string(),
+            kind: db::MediaKind::Person,
+            ..Default::default()
+        };
+        let mut studio = db::Media {
+            title: "Fields test studio".to_string(),
+            kind: db::MediaKind::Studio,
+            ..Default::default()
+        };
+        let mut genre = db::Media {
+            title: "Fields test genre".to_string(),
+            kind: db::MediaKind::Genre,
+            ..Default::default()
+        };
+        for related in [&mut person, &mut studio, &mut genre] {
+            related
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let mut person_ids = vec![person.id];
+        for n in 0..29 {
+            let mut payload_person = db::Media {
+                title: format!("Payload performer {n:02} with a longer fixture name"),
+                kind: db::MediaKind::Person,
+                ..Default::default()
+            };
+            payload_person
+                .save(db)
+                .await
+                .unwrap();
+            person_ids.push(payload_person.id);
+        }
+        let mut movie_relations = [
+            (studio.id, Some(db::RelationRole::Catalog)),
+            (genre.id, Some(db::RelationRole::Catalog)),
+        ]
+        .into_iter()
+        .map(|(right_media_id, role)| db::MediaRelation {
+            left_media_id: movie.id,
+            right_media_id,
+            role,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+        movie_relations.extend(
+            person_ids
+                .iter()
+                .map(|right_media_id| db::MediaRelation {
+                    left_media_id: movie.id,
+                    right_media_id: *right_media_id,
+                    role: Some(db::RelationRole::Actor),
+                    ..Default::default()
+                }),
+        );
+        db::MediaRelation::upsert(db, &movie_relations)
+            .await
+            .unwrap();
+
+        let mut channel = db::Media {
+            title: "Fields test channel".to_string(),
+            kind: db::MediaKind::TvChannel,
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "https://example.com/live.m3u8",
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        channel
+            .save(db)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(movie.id)
+            .bind("Fields test tag")
+            .execute(db)
+            .await
+            .unwrap();
+
+        let request = |path: &'static str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+        let bare_response: serde_json::Value = request("/items?recursive=true")
+            .await
+            .json();
+        let bare_items = bare_response["Items"]
+            .as_array()
+            .unwrap();
+        let bare = bare_items
+            .iter()
+            .find(|item| item["Name"] == "Fields test movie")
+            .expect("movie should be present in recursive item list");
+        for key in [
+            "People",
+            "MediaSources",
+            "Studios",
+            "GenreItems",
+            "Tags",
+            "ExternalUrls",
+            "Path",
+            "Overview",
+            "ProviderIds",
+        ] {
+            assert!(
+                bare.get(key)
+                    .is_none(),
+                "unexpected {key}: {bare}"
+            );
+        }
+        assert!(
+            bare.get("PremiereDate")
+                .is_some(),
+            "PremiereDate should be present in bare lists: {bare}"
+        );
+
+        let bare_channel = bare_items
+            .iter()
+            .find(|item| item["Name"] == "Fields test channel")
+            .expect("channel should be present in recursive item list");
+        assert_eq!(bare_channel["LocationType"], "Remote");
+        assert_eq!(bare_channel["CanDelete"], false);
+        assert_eq!(bare_channel["CanDownload"], false);
+        assert_eq!(bare_channel["LockData"], false);
+        assert_eq!(bare_channel["IsPlaceHolder"], false);
+        assert!(
+            bare_channel
+                .get("MediaSources")
+                .is_none()
+        );
+
+        let detailed_response: serde_json::Value = request(
+            "/items?recursive=true&fields=People,MediaSources,Studios,Genres,Tags,ExternalUrls,Path,Overview,ProviderIds",
+        )
+        .await
+        .json();
+        let detailed = detailed_response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["Name"] == "Fields test movie")
+            .expect("movie should be present in recursive item list");
+        for key in [
+            "People",
+            "MediaSources",
+            "Studios",
+            "GenreItems",
+            "Tags",
+            "ExternalUrls",
+            "Path",
+            "Overview",
+            "ProviderIds",
+        ] {
+            assert!(
+                detailed
+                    .get(key)
+                    .is_some(),
+                "missing {key}: {detailed}"
+            );
+        }
+        assert!(
+            detailed["People"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|person| person["Name"] == "Fields test person")
+        );
+        assert_eq!(detailed["Studios"][0]["Name"], "Fields test studio");
+        assert_eq!(detailed["GenreItems"][0]["Name"], "Fields test genre");
+        assert_eq!(detailed["Tags"][0], "Fields test tag");
+        assert_eq!(detailed["Overview"], "A test overview");
+
+        let detailed_channel = detailed_response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["Name"] == "Fields test channel")
+            .expect("channel should be present in recursive item list");
+        assert_eq!(
+            detailed_channel["MediaSources"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(detailed_channel["MediaSources"][0]["IsRemote"], true);
+
+        for n in 0..44 {
+            let (id, external_ids) = make_content_ids(
+                db::MediaKind::Movie,
+                &format!("tt-fields-payload-{n}"),
+            );
+            db::Media {
+                id,
+                title: format!("Payload movie {n}"),
+                kind: db::MediaKind::Movie,
+                external_ids,
+                ..Default::default()
+            }
+            .save(db)
+            .await
+            .unwrap();
+            db::MediaRelation::upsert(
+                db,
+                &person_ids
+                    .iter()
+                    .map(|right_media_id| db::MediaRelation {
+                        left_media_id: id,
+                        right_media_id: *right_media_id,
+                        role: Some(db::RelationRole::Actor),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+        }
+        let measured: serde_json::Value =
+            request("/items?recursive=true&limit=45&fields=ProviderIds,Genres")
+                .await
+                .json();
+        assert_eq!(
+            measured["Items"]
+                .as_array()
+                .map(Vec::len),
+            Some(45)
+        );
+        let payload_bytes = serde_json::to_vec(&measured)
+            .unwrap()
+            .len();
+        assert!(
+            payload_bytes < 100_000,
+            "45-item list payload exceeded 100 KB: {} bytes",
+            payload_bytes
+        );
+        println!("45-item list payload: {payload_bytes} bytes");
+    }
+
+    // Regression #414: a promoted collection-of-collections must disappear
+    // from /UserViews when every child collection is empty.
+    #[tokio::test]
+    async fn userviews_hides_group_container_with_only_empty_subcollections() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let mut group = db::Media {
+            title: "Empty group".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            promoted: true,
+            ..Default::default()
+        };
+        group
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut child = db::Media {
+            title: "Empty child".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_smart_filter: Some(tag_filter("provider:NobodyHasThis")),
+            promoted: false,
+            ..Default::default()
+        };
+        child
+            .save(db)
+            .await
+            .unwrap();
+        db::Media::set_parent_id(db, &[child.id], Some(group.id))
+            .await
+            .unwrap();
+
+        let body: serde_json::Value = server
+            .get("/userviews")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let group_id = group
+            .id
+            .to_string()
+            .replace('-', "");
+
+        assert!(
+            !body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["Id"].as_str() == Some(group_id.as_str())),
+            "group container with only empty subcollections must not appear in /UserViews; got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn userviews_hides_nested_empty_group_containers() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let mut root = db::Media {
+            title: "Empty root group".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            promoted: true,
+            ..Default::default()
+        };
+        root.save(db)
+            .await
+            .unwrap();
+
+        let mut nested = db::Media {
+            title: "Empty nested group".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            parent_id: Some(root.id),
+            ..Default::default()
+        };
+        nested
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut leaf = db::Media {
+            title: "Empty nested child".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            collection_smart_filter: Some(tag_filter("provider:NobodyHasThis")),
+            parent_id: Some(nested.id),
+            ..Default::default()
+        };
+        leaf.save(db)
+            .await
+            .unwrap();
+
+        let body: serde_json::Value = server
+            .get("/userviews")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let root_id = root
+            .id
+            .to_string()
+            .replace('-', "");
+
+        assert!(
+            !body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["Id"].as_str() == Some(root_id.as_str())),
+            "nested empty group containers must not appear in /UserViews; got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn userviews_keeps_group_container_with_populated_subcollection() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let mut group = db::Media {
+            title: "Populated group".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Collection),
+            promoted: true,
+            ..Default::default()
+        };
+        group
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut child = db::Media {
+            title: "Populated child".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            parent_id: Some(group.id),
+            ..Default::default()
+        };
+        child
+            .save(db)
+            .await
+            .unwrap();
+
+        let external_ids = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt_issue414".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let mut movie = db::Media {
+            id: Uuid::from(&MediaIdRaw {
+                kind: db::MediaKind::Movie,
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Collection member".to_string(),
+            kind: db::MediaKind::Movie,
+            external_ids,
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+        db::MediaRelation::add_collection_items(db, &child.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let body: serde_json::Value = server
+            .get("/userviews")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let group_id = group
+            .id
+            .to_string()
+            .replace('-', "");
+
+        assert!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["Id"].as_str() == Some(group_id.as_str())),
+            "group container with a populated subcollection must appear in /UserViews; got: {body}"
+        );
+    }
+
     // Regression: GET /Items?parentId=<alias-uuid> used db::Media::get_by_id for the parent
     // lookup, which does a straight WHERE id = $1 and cannot follow alias mappings in the
     // in-memory store. Stremio addons expose series under a virtual alias UUID; children are
@@ -4157,8 +5751,6 @@ mod tests {
     // before the fix.
     #[tokio::test]
     async fn items_latest_alias_applies_collection_filters() {
-        use crate::db::auth;
-
         let (server, guard, token) = authenticated_server().await;
         let auth_hdr = auth_header_with_token(&token);
         let db = &guard
@@ -4375,7 +5967,7 @@ mod tests {
             media_streams: vec![
                 crate::api::MediaStream {
                     codec: Some("h264".to_string()),
-                    type_: Some(crate::api::MediaStreamType::Video),
+                    type_: crate::api::MediaStreamType::Video,
                     index: 0,
                     width: Some(1920),
                     height: Some(1080),
@@ -4383,13 +5975,13 @@ mod tests {
                 },
                 crate::api::MediaStream {
                     codec: Some("aac".to_string()),
-                    type_: Some(crate::api::MediaStreamType::Audio),
+                    type_: crate::api::MediaStreamType::Audio,
                     index: 1,
                     ..Default::default()
                 },
                 crate::api::MediaStream {
                     codec: Some("subrip".to_string()),
-                    type_: Some(crate::api::MediaStreamType::Subtitle),
+                    type_: crate::api::MediaStreamType::Subtitle,
                     index: 2,
                     language: Some("fra".to_string()),
                     is_text_subtitle_stream: true,
@@ -4397,7 +5989,7 @@ mod tests {
                 },
                 crate::api::MediaStream {
                     codec: Some("subrip".to_string()),
-                    type_: Some(crate::api::MediaStreamType::Subtitle),
+                    type_: crate::api::MediaStreamType::Subtitle,
                     index: 3,
                     language: Some("eng".to_string()),
                     is_text_subtitle_stream: true,
@@ -4433,11 +6025,14 @@ mod tests {
         media
     }
 
-    /// The Items endpoint (detail page) must apply the server's global
-    /// preferred_metadata_language as a subtitle fallback when the user has no
-    /// subtitle language preference.
+    /// Items detail deliberately never shows subtitle tracks — addon subtitle
+    /// fetches are slow network round trips and most clients never surface
+    /// subtitles on a details page anyway. Only PlaybackInfo (called when a
+    /// client actually starts playback) advertises them. This must hold even
+    /// when embedded subtitle streams are present in probe data and a server
+    /// metadata-language fallback would otherwise pick one as default.
     #[tokio::test]
-    async fn test_items_detail_applies_server_metadata_language_subtitle_fallback() {
+    async fn test_items_detail_never_shows_subtitle_tracks() {
         use crate::{api::ServerConfiguration, db::Settings};
 
         let (server, guard, token) = authenticated_server().await;
@@ -4466,10 +6061,199 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
+        let streams = body["MediaSources"][0]["MediaStreams"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            streams
+                .iter()
+                .all(|s| s["Type"] != "Subtitle"),
+            "Items detail must never include subtitle streams, even embedded ones from probe data"
+        );
         assert_eq!(
-            body["MediaSources"][0]["DefaultSubtitleStreamIndex"].as_i64(),
-            Some(2),
-            "detail page should fall back to server preferred_metadata_language 'fr' (French subtitle, index 2) when the user has no subtitle language preference"
+            body["MediaSources"][0]["DefaultSubtitleStreamIndex"],
+            serde_json::Value::Null,
+            "Items detail must never set a default subtitle stream index"
+        );
+    }
+
+    /// A subtitle file next to the video is listed on the item at the index
+    /// PlaybackInfo gives it, and served at that index without a session:
+    /// Android TV hands the item's subtitles to an external player, which
+    /// fetches them with no credentials.
+    #[tokio::test]
+    async fn a_sidecar_subtitle_is_listed_on_the_item_like_in_playbackinfo() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now().naive_utc();
+
+        let addon = crate::addons::addon::Addon {
+            id: Uuid::new_v4(),
+            name: "local".to_string(),
+            preset: remux_sdks::remux::AddonPresetRef {
+                kind: "opendal-local".to_string(),
+                config: serde_json::json!({
+                    "media_kind": "movie",
+                    "paths": [dir.path().to_str().unwrap()],
+                })
+                .into(),
+            },
+            resources: vec![
+                remux_sdks::stremio::ResourceType::Stream,
+                remux_sdks::stremio::ResourceType::Subtitles,
+            ],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        addon
+            .insert(&ctx.db)
+            .await
+            .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+        let sub_name = "Sidecar.Movie.2020.hu.srt";
+        let sub_path = dir
+            .path()
+            .join(sub_name);
+        std::fs::write(&sub_path, "1\n00:00:01,000 --> 00:00:02,000\nSzia\n").unwrap();
+        sqlx::query(
+            "INSERT INTO opendal_files (id, addon_id, media_kind, path, name, imdb_id, scanned_at) \
+             VALUES (?, ?, 'subtitle', ?, ?, 'tt7000001', ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(addon.id)
+        .bind(sub_path.to_str().unwrap())
+        .bind(sub_name)
+        .bind(now)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+        let movie =
+            insert_media(&ctx.db, "Sidecar Movie", db::MediaKind::Movie, "tt7000001")
+                .await;
+        let id = movie.id;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let mut stream = db::Media {
+            title: "Sidecar.Movie.2020.mkv".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(id),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "Sidecar.Movie.2020.mkv".into(),
+                ),
+                filename: Some("Sidecar.Movie.2020.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(crate::api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                bitrate: Some(8_000_000),
+                run_time_ticks: Some(100_000_000),
+                media_streams: vec![
+                    crate::api::MediaStream {
+                        codec: Some("h264".to_string()),
+                        type_: crate::api::MediaStreamType::Video,
+                        index: 0,
+                        width: Some(1920),
+                        height: Some(1080),
+                        ..Default::default()
+                    },
+                    crate::api::MediaStream {
+                        codec: Some("aac".to_string()),
+                        type_: crate::api::MediaStreamType::Audio,
+                        index: 1,
+                        ..Default::default()
+                    },
+                ],
+                remux: Some(remux_sdks::remux::MediaSourceRemuxInfo {
+                    source: Some(crate::api::ProbeOrigin::Ffprobe),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let sidecar = |body: &serde_json::Value| {
+            body["MediaSources"][0]["MediaStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["Type"] == "Subtitle" && s["Language"] == "hu")
+                .map(|s| {
+                    (
+                        s["Index"]
+                            .as_i64()
+                            .unwrap(),
+                        s["IsExternal"].clone(),
+                        s["Path"].clone(),
+                    )
+                })
+        };
+        let item: serde_json::Value = server
+            .get(&format!("/items/{id}"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_params(&[("Fields", "MediaSources")])
+            .await
+            .json();
+        let on_item = sidecar(&item).expect("the item lists the sidecar");
+        assert_eq!(
+            on_item,
+            (2, serde_json::json!(true), serde_json::json!(sub_name))
+        );
+
+        let playback: serde_json::Value = server
+            .post(&format!("/items/{id}/playbackinfo"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .json(&serde_json::json!({ "MaxStreamingBitrate": 100_000_000 }))
+            .await
+            .json();
+        assert_eq!(sidecar(&playback).map(|(index, ..)| index), Some(on_item.0));
+
+        let resp = server
+            .get(&format!(
+                "/videos/{id}/{}/subtitles/{}/stream.srt",
+                item["MediaSources"][0]["Id"]
+                    .as_str()
+                    .unwrap(),
+                on_item.0
+            ))
+            .await;
+        resp.assert_status_ok();
+        assert!(
+            resp.text()
+                .contains("Szia")
         );
     }
 

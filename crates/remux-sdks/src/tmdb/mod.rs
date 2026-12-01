@@ -12,6 +12,8 @@ pub mod movie;
 pub use movie::*;
 pub mod series;
 pub use series::*;
+pub mod translations;
+pub use translations::*;
 
 pub trait IdSetter {
     fn id(self, id: i64) -> Self;
@@ -51,8 +53,12 @@ pub enum ExternalIdType {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct FindByIdResponse {
+    #[serde(default)]
     pub movie_results: Vec<Movie>,
+    #[serde(default)]
     pub tv_results: Vec<Series>,
+    #[serde(default)]
+    pub tv_episode_results: Vec<series::Episode>,
 }
 
 // pub fn get_endpoint_for_media_type(t: media::MediaType) -> tmdb::MediaEndpoint {
@@ -71,6 +77,100 @@ pub fn default_append_to_response() -> Vec<String> {
         "release_dates".to_string(),
         "content_ratings".to_string(),
     ]
+}
+
+/// `append_to_response=translations`: the title and overview in each language
+/// TMDB has them in.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translations {
+    #[serde(default)]
+    pub translations: Vec<Translation>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Translation {
+    #[serde(default)]
+    pub iso_639_1: String,
+    #[serde(default)]
+    pub iso_3166_1: String,
+    #[serde(default)]
+    pub data: TranslationData,
+}
+
+/// Movies carry `title`, series carry `name`; either is empty when the
+/// translated title equals the original.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TranslationData {
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+}
+
+impl Translations {
+    /// The first non-empty overview in `language` (ISO 639-1), from the
+    /// language's home country first, then any other.
+    pub fn overview(&self, language: &str) -> Option<remux_utils::NonEmptyString> {
+        self.in_language(language, None)
+            .find_map(|t| {
+                t.data
+                    .overview
+                    .clone()
+                    .and_then(|o| remux_utils::NonEmptyString::try_new(o).ok())
+            })
+    }
+}
+
+/// `append_to_response=videos`: trailers, teasers, clips and the like.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Videos {
+    #[serde(default)]
+    pub results: Vec<Video>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Video {
+    pub key: String,
+    pub site: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub official: bool,
+    pub iso_639_1: Option<String>,
+}
+
+impl Videos {
+    /// The YouTube trailers, best first: those in `language` (an ISO 639-1
+    /// code), then official ones, otherwise in TMDB's order. Teasers stand
+    /// in only when there is no trailer at all.
+    pub fn youtube_trailers(&self, language: Option<&str>) -> Vec<&Video> {
+        let youtube = |kind: &str| {
+            self.results
+                .iter()
+                .filter(|v| {
+                    v.site == "YouTube"
+                        && v.kind == kind
+                        && !v
+                            .key
+                            .is_empty()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut trailers = youtube("Trailer");
+        if trailers.is_empty() {
+            trailers = youtube("Teaser");
+        }
+        trailers.sort_by_key(|v| {
+            (
+                language.is_none()
+                    || v.iso_639_1
+                        .as_deref()
+                        != language,
+                !v.official,
+            )
+        });
+        trailers
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -212,6 +312,34 @@ pub struct CrewMember {
 pub struct Credits {
     pub cast: Vec<CastMember>,
     pub crew: Vec<CrewMember>,
+}
+
+/// `append_to_response=aggregate_credits` on a series: everyone who was
+/// in any episode, not only the latest season's cast that `credits` has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCredits {
+    #[serde(default)]
+    pub cast: Vec<AggregateCastMember>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateCastMember {
+    pub id: i64,
+    pub name: String,
+    pub profile_path: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<AggregateRole>,
+    #[serde(default)]
+    pub total_episode_count: i64,
+    #[serde(default)]
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AggregateRole {
+    pub character: Option<String>,
+    #[serde(default)]
+    pub episode_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -392,6 +520,65 @@ impl Endpoint for PersonDetailsEndpoint {
     }
 }
 
+/// Whether a person credit is a movie or a TV show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreditMediaType {
+    Movie,
+    Tv,
+    #[serde(other)]
+    Other,
+}
+
+/// One title in a person's `combined_credits`, as cast or crew. Movies carry
+/// `title`/`release_date`, TV shows `name`/`first_air_date`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PersonCredit {
+    pub id: i64,
+    pub media_type: CreditMediaType,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub release_date: Option<chrono::NaiveDate>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub first_air_date: Option<chrono::NaiveDate>,
+    pub poster_path: Option<String>,
+    pub popularity: Option<f64>,
+    #[serde(default)]
+    pub genre_ids: Vec<i64>,
+    #[serde(default)]
+    pub adult: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PersonCombinedCredits {
+    #[serde(default)]
+    pub cast: Vec<PersonCredit>,
+    #[serde(default)]
+    pub crew: Vec<PersonCredit>,
+}
+
+/// `GET /person/{person_id}/combined_credits`, titles in `language` when set.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonCombinedCreditsEndpoint {
+    #[serde(skip)]
+    pub person_id: i64,
+    pub language: Option<String>,
+}
+
+impl Endpoint for PersonCombinedCreditsEndpoint {
+    type Output = PersonCombinedCredits;
+
+    fn path(&self) -> String {
+        format!("person/{}/combined_credits", self.person_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
+    }
+}
+
 /// `GET /discover/movie`
 #[derive(Debug, Clone)]
 pub struct DiscoverMovieEndpoint {
@@ -503,6 +690,7 @@ impl Endpoint for TrendingTvEndpoint {
 pub struct WatchProvider {
     pub provider_id: i64,
     pub provider_name: String,
+    pub logo_path: Option<String>,
 }
 
 /// Per-country availability from `/watch/providers`.
@@ -555,4 +743,69 @@ impl Endpoint for TvWatchProvidersEndpoint {
     }
 }
 
+/// Response for `GET /watch/providers/movie` and `GET /watch/providers/tv`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AllWatchProvidersResponse {
+    #[serde(default)]
+    pub results: Vec<WatchProvider>,
+}
+
+/// `GET /watch/providers/movie` — list all streaming providers for movies.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AllMovieWatchProvidersEndpoint {
+    pub language: Option<String>,
+    pub watch_region: Option<String>,
+}
+
+impl Endpoint for AllMovieWatchProvidersEndpoint {
+    type Output = AllWatchProvidersResponse;
+
+    fn path(&self) -> String {
+        "watch/providers/movie".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
+    }
+}
+
 //https://files.tmdb.org/p/exports/movie_ids_05_15_2024.json.gz
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_trailers_put_the_language_and_official_ones_first() {
+        let videos: Videos = serde_json::from_value(serde_json::json!({"results": [
+            {"key": "clip", "site": "YouTube", "type": "Clip", "official": true, "iso_639_1": "de"},
+            {"key": "vimeo", "site": "Vimeo", "type": "Trailer", "official": true, "iso_639_1": "de"},
+            {"key": "fan", "site": "YouTube", "type": "Trailer", "official": false, "iso_639_1": "en"},
+            {"key": "en", "site": "YouTube", "type": "Trailer", "official": true, "iso_639_1": "en"},
+            {"key": "de", "site": "YouTube", "type": "Trailer", "official": false, "iso_639_1": "de"},
+            {"key": "teaser", "site": "YouTube", "type": "Teaser", "official": true, "iso_639_1": "de"}
+        ]}))
+        .unwrap();
+        let keys = |language| {
+            videos
+                .youtube_trailers(language)
+                .into_iter()
+                .map(|v| {
+                    v.key
+                        .as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(Some("de")), ["de", "en", "fan"]);
+        assert_eq!(keys(None), ["en", "fan", "de"]);
+    }
+
+    #[test]
+    fn teasers_stand_in_when_there_is_no_trailer() {
+        let videos: Videos = serde_json::from_value(serde_json::json!({"results": [
+            {"key": "teaser", "site": "YouTube", "type": "Teaser", "official": true}
+        ]}))
+        .unwrap();
+        assert_eq!(videos.youtube_trailers(None)[0].key, "teaser");
+    }
+}

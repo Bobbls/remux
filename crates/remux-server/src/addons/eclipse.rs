@@ -7,13 +7,53 @@ use uuid::Uuid;
 use super::{
     AddonCapabilities, AddonKind, AddonMetadata, AddonOption, AddonOptionType,
     AddonPreset, AddonPresetRegistration, MediaKind, ResourceType, StreamAddon,
-    stremio::{StremioManifestUrl, parse_manifest_info},
+    stremio::StremioManifestUrl,
 };
 use crate::{
     AppContext, db,
-    services::stremio as stremio_service,
     stream::{StreamDescriptor, StreamInfo},
 };
+
+/// Eclipse manifests are not Stremio manifests: `resources` also lists
+/// Eclipse-only entries (`settings`, `isrc`, `resolve`, ...) that the Stremio
+/// parser rejects, so read only what we need and ignore the rest.
+#[derive(Deserialize)]
+struct EclipseManifest {
+    #[serde(default)]
+    resources: Vec<String>,
+    #[serde(default)]
+    types: Vec<String>,
+}
+
+impl EclipseManifest {
+    fn info(&self) -> super::ManifestInfo {
+        let resources = self
+            .resources
+            .iter()
+            .filter_map(|r| {
+                r.parse::<ResourceType>()
+                    .ok()
+            })
+            .filter(|r| matches!(r, ResourceType::Stream | ResourceType::Search))
+            .map(|name| remux_sdks::stremio::ResourceRef {
+                name,
+                types: self
+                    .types
+                    .clone(),
+                id_prefixes: None,
+            })
+            .collect();
+        let types = self
+            .types
+            .iter()
+            .map(|t| {
+                serde_json::from_value(serde_json::Value::String(t.clone()))
+                    .unwrap_or(remux_sdks::stremio::MediaType::Other(t.clone()))
+            })
+            .collect();
+        (resources, types)
+    }
+}
 
 #[derive(Deserialize)]
 struct EclipseSearchResponse {
@@ -51,21 +91,9 @@ fn normalize_stream_url(url: &str) -> &str {
         .unwrap_or(url)
 }
 
-fn eclipse_preset_options(
-    default_url: &'static str,
-    generate_url: &'static str,
-) -> Vec<AddonOption> {
-    vec![AddonOption {
-        id: "manifest_url".to_string(),
-        name: "Manifest URL".to_string(),
-        description: Some(format!(
-            "Optional. You can generate a new manifest URL at {generate_url}"
-        )),
-        required: false,
-        default: Some(serde_json::Value::String(default_url.to_string())),
-        kind: AddonOptionType::Url,
-    }]
-}
+/// Per-request timeout, set on each call (the shared client has none): covers
+/// connecting, the whole response and its body, so a provider that stalls cannot hang startup or an addon reload.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn eclipse_from_cfg(
     default_url: &'static str,
@@ -79,7 +107,7 @@ fn eclipse_from_cfg(
             !s.trim()
                 .is_empty()
         })
-        .unwrap_or(default_url)
+        .ok_or_else(|| anyhow!("manifest_url is required"))?
         .to_string();
     let manifest_url = StremioManifestUrl::try_new(raw_url)
         .map_err(|e| anyhow!("Invalid manifest_url: {e}"))?;
@@ -87,6 +115,7 @@ fn eclipse_from_cfg(
     let addon = Arc::new(EclipseAddon {
         manifest_url,
         client,
+        manifest: Default::default(),
     });
     Ok(AddonCapabilities {
         kind: Some(addon.clone()),
@@ -95,25 +124,40 @@ fn eclipse_from_cfg(
     })
 }
 
-const MONOCHROME_URL: &str = "https://monochrome1.cyrusna29.workers.dev/u/206f62ce5c9a5c710f2178a16238/manifest.json";
-const MONOCHROME_GENERATE_URL: &str = "https://monochrome1.cyrusna29.workers.dev";
-
-pub struct MonochromePreset;
-
-inventory::submit! {
-    AddonPresetRegistration(|| Box::new(MonochromePreset))
+/// `base` with `segments` appended to its path. The query (an addon token may
+/// live there) is kept and `query` is added to it; a trailing slash on the
+/// base does not produce an empty segment.
+fn endpoint(base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<url::Url> {
+    let mut url = url::Url::parse(base)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("manifest_url cannot be a base"))?
+        .pop_if_empty()
+        .extend(segments);
+    if !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(query);
+    }
+    Ok(url)
 }
 
-impl AddonPreset for MonochromePreset {
+/// Generic Eclipse addon: the user pastes their own manifest URL.
+pub struct EclipsePreset;
+
+inventory::submit! {
+    AddonPresetRegistration(|| Box::new(EclipsePreset))
+}
+
+impl AddonPreset for EclipsePreset {
     fn id(&self) -> &'static str {
-        "monochrome"
+        "eclipse"
     }
 
     fn metadata(&self) -> AddonMetadata {
         AddonMetadata {
-            id: "monochrome".to_string(),
-            display_name: "Monochrome".to_string(),
-            description: "Search and stream music".to_string(),
+            id: "eclipse".to_string(),
+            display_name: "Eclipse music".to_string(),
+            description: "Search and stream music from an Eclipse addon manifest"
+                .to_string(),
             icon: None,
             supported_resources: vec![
                 AddonMetadata::simple_resource(ResourceType::Stream),
@@ -130,7 +174,20 @@ impl AddonPreset for MonochromePreset {
                 MediaKind::Album,
                 MediaKind::Artist,
             ],
-            options: eclipse_preset_options(MONOCHROME_URL, MONOCHROME_GENERATE_URL),
+            options: vec![AddonOption {
+                id: "manifest_url".to_string(),
+                name: "Manifest URL".to_string(),
+                description: Some(
+                    "The manifest.json URL of your Eclipse addon. \
+                     Examples of sites where you can get a manifest: \
+                     https://nullbeat.thevolecitor.qzz.io, \
+                     https://tido.tido.tido.rickyaddons.dpdns.org"
+                        .to_string(),
+                ),
+                required: true,
+                default: None,
+                kind: AddonOptionType::Url,
+            }],
         }
     }
 
@@ -229,13 +286,10 @@ impl AddonPreset for EclipsePreset {
 pub struct EclipseAddon {
     manifest_url: StremioManifestUrl,
     client: reqwest::Client,
+    manifest: super::ManifestCache,
 }
 
 impl EclipseAddon {
-    fn service(&self) -> Result<stremio_service::StremioService> {
-        stremio_service::StremioService::from_url(&self.manifest_url)
-    }
-
     fn base_url(&self) -> &str {
         self.manifest_url
             .as_ref()
@@ -256,11 +310,22 @@ impl AddonKind for EclipseAddon {
             Vec<remux_sdks::stremio::MediaType>,
         )>,
     > {
-        let svc = self.service()?;
-        let manifest = svc
-            .get_manifest()
+        let info = self
+            .manifest
+            .get_or_fetch(|| async {
+                let manifest = self
+                    .client
+                    .get(endpoint(self.base_url(), &["manifest.json"], &[])?)
+                    .timeout(REQUEST_TIMEOUT)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<EclipseManifest>()
+                    .await?;
+                Ok(manifest.info())
+            })
             .await?;
-        Ok(Some(parse_manifest_info(&manifest)))
+        Ok(Some(info))
     }
 }
 

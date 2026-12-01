@@ -10,9 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::{
+    collections::{HashMap, HashSet},
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -53,13 +54,23 @@ impl AddonPreset for StremioPreset {
                 AddonMetadata::simple_resource(ResourceType::Subtitles),
                 AddonMetadata::simple_resource(ResourceType::Stream),
             ],
-            supported_types: vec![MediaKind::Movie, MediaKind::Series],
+            supported_types: vec![
+                MediaKind::Movie,
+                MediaKind::Series,
+                MediaKind::TvChannel,
+                MediaKind::TvProgram,
+            ],
             supported_resources_user: vec![
                 ResourceType::Search,
                 ResourceType::Subtitles,
                 ResourceType::Stream,
             ],
-            supported_types_user: vec![MediaKind::Movie, MediaKind::Series],
+            supported_types_user: vec![
+                MediaKind::Movie,
+                MediaKind::Series,
+                MediaKind::TvChannel,
+                MediaKind::TvProgram,
+            ],
             options: vec![AddonOption {
                 id: "manifest_url".to_string(),
                 name: "Manifest URL".to_string(),
@@ -73,7 +84,7 @@ impl AddonPreset for StremioPreset {
 
     fn from_cfg(
         &self,
-        _addon_id: Uuid,
+        addon_id: Uuid,
         cfg: &serde_json::Value,
         config: &crate::Config,
     ) -> Result<AddonCapabilities> {
@@ -86,11 +97,14 @@ impl AddonPreset for StremioPreset {
             .map_err(|e| anyhow!("Invalid manifest_url: {e}"))?;
         let client = super::make_http_client(config);
         let addon = Arc::new(StremioAddon {
+            addon_id,
             manifest_url,
             client,
             medias_cache: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            failed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            manifest: Default::default(),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -128,7 +142,20 @@ pub(super) fn parse_manifest_info(
             continue;
         }
         seen_names.push(name.clone());
-        resources.push(res.into_ref());
+        // A resource given as a plain string takes the manifest's top-level
+        // `types` and `idPrefixes` (Stremio addon SDK, manifest.md). An object
+        // resource without `idPrefixes` means all ids.
+        let inherit = matches!(res, remux_sdks::stremio::Resource::Simple(_));
+        let mut resource_ref = res.into_ref();
+        if inherit {
+            resource_ref.types = manifest
+                .types
+                .clone();
+            resource_ref.id_prefixes = manifest
+                .id_prefixes
+                .clone();
+        }
+        resources.push(resource_ref);
     }
 
     // Detect search support via catalog extras and synthesise a Search resource if needed.
@@ -185,18 +212,10 @@ pub(super) fn parse_manifest_info(
 )]
 pub struct StremioManifestUrl(String);
 
-fn deserialize_option_aio_url<'de, D>(
-    de: D,
-) -> Result<Option<StremioManifestUrl>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw: Option<String> = Option::deserialize(de)?;
-    Ok(raw.and_then(|s| StremioManifestUrl::try_new(s).ok()))
-}
-
 pub struct StremioAddon {
+    addon_id: Uuid,
     manifest_url: StremioManifestUrl,
+    #[allow(dead_code)] // the service builds its own client
     client: reqwest::Client,
     /// Raw Stremio `Meta` cached per series lookup-id for the duration of one tree sync.
     /// Shared between the tree-children path and `stremio_meta_fetch` so the API is
@@ -204,11 +223,21 @@ pub struct StremioAddon {
     medias_cache: Arc<
         std::sync::Mutex<std::collections::HashMap<String, Arc<sdks::stremio::Meta>>>,
     >,
+    /// Series-level lookup ids whose fetch already failed during this tree
+    /// walk. Without this, every season and episode under a series whose
+    /// fetch failed independently retries the identical failing request —
+    /// once for the series, then again for every child. Checked alongside
+    /// `medias_cache` and evicted at the same point, by `on_series_done`.
+    failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    manifest: super::ManifestCache,
 }
 
 impl StremioAddon {
     fn service(&self) -> Result<stremio_service::StremioService> {
-        stremio_service::StremioService::from_url(&self.manifest_url)
+        Ok(
+            stremio_service::StremioService::from_url(&self.manifest_url)?
+                .with_shared_rate_limit(common::addon_rate_limit(self.addon_id)),
+        )
     }
 }
 
@@ -226,16 +255,77 @@ impl AddonKind for StremioAddon {
             Vec<remux_sdks::stremio::MediaType>,
         )>,
     > {
-        let svc = self.service()?;
-        let manifest = svc
-            .get_manifest()
+        let info = self
+            .manifest
+            .get_or_fetch(|| async {
+                let manifest = self
+                    .service()?
+                    .get_manifest()
+                    .await?;
+                Ok(parse_manifest_info(&manifest))
+            })
             .await?;
-        Ok(Some(parse_manifest_info(&manifest)))
+        Ok(Some(info))
     }
 }
 
 #[async_trait]
 impl CatalogAddon for StremioAddon {
+    async fn refresh_catalog_guides(
+        &self,
+        ctx: &AppContext,
+        catalogs: &[ResolvedCatalog],
+    ) -> Result<usize> {
+        if !catalogs
+            .iter()
+            .any(|catalog| catalog.enabled)
+        {
+            return Ok(0);
+        }
+        let svc = self.service()?;
+        let manifest = svc
+            .get_manifest()
+            .await?;
+        if !manifest
+            .behavior_hints
+            .is_some_and(|hints| hints.epg_provider)
+        {
+            return Ok(0);
+        }
+        let mut guide_catalogs = Vec::new();
+        for resolved in catalogs
+            .iter()
+            .filter(|catalog| catalog.enabled)
+        {
+            let Some(("tv", id)) = resolved
+                .provider_catalog_id
+                .split_once(':')
+            else {
+                continue;
+            };
+            let Some(catalog) = manifest
+                .catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.kind == "tv"
+                        && catalog.id == id
+                        && catalog
+                            .extra
+                            .iter()
+                            .any(|extra| extra.name == "date")
+                })
+            else {
+                continue;
+            };
+            let supports_skip = catalog
+                .extra
+                .iter()
+                .any(|extra| extra.name == "skip");
+            guide_catalogs.push((id, supports_skip));
+        }
+        refresh_dated_guides(&ctx.db, &svc, &guide_catalogs, chrono::Utc::now()).await
+    }
+
     async fn catalog_list(&self, _ctx: &AppContext) -> Result<Vec<CatalogInfo>> {
         let svc = self.service()?;
         let manifest = svc
@@ -311,6 +401,17 @@ impl CatalogAddon for StremioAddon {
         ctx: &AppContext,
         local_id: &str,
     ) -> Result<Option<Pin<Box<dyn Stream<Item = db::Media> + Send>>>> {
+        Ok(self
+            .catalog_stream_tracked(ctx, local_id)
+            .await?
+            .map(CatalogStream::into_boxed))
+    }
+
+    async fn catalog_stream_tracked(
+        &self,
+        ctx: &AppContext,
+        local_id: &str,
+    ) -> Result<Option<CatalogStream>> {
         let svc = self.service()?;
 
         let (kind, id) = local_id
@@ -328,9 +429,29 @@ impl CatalogAddon for StremioAddon {
                     .any(|e| e.name == "skip")
             })
             .unwrap_or(false);
+        // Catalog pages are fetched speculatively — up to `page_concurrency`
+        // pages start in parallel before the first empty/404 page is even
+        // seen, since there's no way to know the true page count up front.
+        // `meta_concurrency` bounds a very different thing (how many *items*
+        // get enriched concurrently across a whole refresh) and can be set
+        // much higher than is sane for this; capped independently so a large
+        // `meta_concurrency` can't turn a one-page catalog into a burst of
+        // speculative requests (and avoidable 429s) against one addon.
+        const MAX_CATALOG_PAGE_CONCURRENCY: usize = 5;
+        let page_concurrency = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .meta_concurrency
+            .max(1)
+            .min(MAX_CATALOG_PAGE_CONCURRENCY as i64)
+            as usize;
 
-        let stream = svc
-            .get_catalog_stream(kind.to_string(), id.to_string(), supports_skip)
+        let (stream, completeness) = svc
+            .get_catalog_stream(
+                kind.to_string(),
+                id.to_string(),
+                supports_skip,
+                page_concurrency,
+            )
             .await?;
         let tmdb_client = crate::common::tmdb_client(
             &ctx.db,
@@ -354,11 +475,13 @@ impl CatalogAddon for StremioAddon {
                     }
                     match db::stremio_meta_to_medias(meta) {
                         Ok(mut items) => {
-                            // Only emit the top-level item (series/movie).
-                            // Seasons and episodes are populated by sync_tree
-                            // during RefreshLibrary, avoiding FK constraint
-                            // failures when chunks are split across parents.
-                            items.retain(|x| x.parent_id.is_none());
+                            // Only emit top-level content. Seasons and episodes
+                            // are populated by sync_tree during RefreshLibrary,
+                            // but a scheduled virtual channel's program must be
+                            // imported alongside its channel for the live guide.
+                            items.retain(|x| {
+                                x.parent_id.is_none() || x.kind == db::MediaKind::TvProgram
+                            });
                             if let Some(top) = items.first_mut() {
                                 top.parent_id = None;
                             }
@@ -374,8 +497,183 @@ impl CatalogAddon for StremioAddon {
             .buffer_unordered(10)
             .flat_map(futures::stream::iter);
 
-        Ok(Some(Box::pin(stream)))
+        Ok(Some(CatalogStream::new(Box::pin(stream), completeness)))
     }
+}
+
+/// How many UTC days of a native Stremio guide to import, starting today.
+const NATIVE_GUIDE_MAX_DAYS: u64 = 7;
+
+async fn refresh_dated_guides(
+    pool: &SqlitePool,
+    service: &stremio_service::StremioService,
+    catalogs: &[(&str, bool)],
+    started: chrono::DateTime<chrono::Utc>,
+) -> Result<usize> {
+    let today = started.date_naive();
+    let mut complete = true;
+    let mut refreshed_channels = HashSet::new();
+    let mut total = 0;
+    for &(catalog, supports_skip) in catalogs {
+        // Read ahead day by day until the provider runs out of programmes.
+        for offset in 0..NATIVE_GUIDE_MAX_DAYS {
+            let date = today + chrono::Days::new(offset);
+            match service
+                .get_guide(catalog, date, supports_skip)
+                .await
+            {
+                Ok(guide) => {
+                    let (count, channels) = import_guide_programs(pool, guide).await?;
+                    total += count;
+                    refreshed_channels.extend(channels);
+                    if count == 0 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    complete = false;
+                    let error = crate::playback::probe::redact_urls_in(&e.to_string());
+                    warn!(%date, %catalog, error = %error, "failed to fetch dated Stremio guide");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Catalogs may contain the same channel. Wait until every date and catalog
+    // has been read before deciding which programmes were absent.
+    if complete {
+        let channels: Vec<_> = refreshed_channels
+            .into_iter()
+            .collect();
+        for chunk in channels.chunks(200) {
+            let mut query = sqlx::QueryBuilder::new(
+                "DELETE FROM media WHERE kind = 'tv_program'
+                 AND json_extract(external_ids, '$.stremio_live_channel_id') IS NOT NULL
+                 AND updated_at < ",
+            );
+            query.push_bind(started.naive_utc());
+            query.push(" AND parent_id IN (");
+            let mut ids = query.separated(", ");
+            for &id in chunk {
+                ids.push_bind(id);
+            }
+            query.push(")");
+            query
+                .build()
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(total)
+}
+
+async fn import_guide_programs(
+    pool: &SqlitePool,
+    guide: Vec<sdks::stremio::GuideChannel>,
+) -> Result<(usize, Vec<Uuid>)> {
+    let guide: HashMap<_, _> = guide
+        .into_iter()
+        .map(|row| {
+            (
+                common::stable_media_uuid(&db::MediaKind::TvChannel, &row.id),
+                row,
+            )
+        })
+        .collect();
+    let channel_ids: Vec<_> = guide
+        .keys()
+        .copied()
+        .collect();
+    let channels: Vec<_> = db::Media::get_by_ids(pool, &channel_ids)
+        .await?
+        .into_iter()
+        .filter(|channel| channel.kind == db::MediaKind::TvChannel && channel.enabled)
+        .collect();
+    let programs: HashMap<_, _> = channels
+        .iter()
+        .flat_map(|channel| {
+            let row = &guide[&channel.id];
+            row.videos
+                .iter()
+                .filter_map(move |video| guide_program(channel, &row.id, video))
+        })
+        .map(|program| (program.id, program))
+        .collect();
+    let rows: Vec<_> = programs
+        .into_values()
+        .collect();
+    for batch in rows.chunks(500) {
+        db::Media::upsert(pool, batch).await?;
+    }
+    Ok((
+        rows.len(),
+        channels
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect(),
+    ))
+}
+
+fn guide_program(
+    channel: &db::Media,
+    stremio_channel_id: &str,
+    video: &sdks::stremio::GuideProgram,
+) -> Option<db::Media> {
+    let start = video.start_time?;
+    let end = video.end_time?;
+    if end <= start
+        || video
+            .id
+            .is_empty()
+    {
+        return None;
+    }
+    let title = video
+        .title
+        .as_deref()
+        .or(video
+            .name
+            .as_deref())?
+        .trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut media = db::Media {
+        id: Uuid::new_v5(
+            &channel.id,
+            video
+                .id
+                .as_bytes(),
+        ),
+        kind: db::MediaKind::TvProgram,
+        parent_id: Some(channel.id),
+        title: title.to_owned(),
+        live_start: Some(start.naive_utc()),
+        live_end: Some(end.naive_utc()),
+        description: video
+            .overview
+            .clone()
+            .and_then(|text| db::NonEmptyString::try_new(text).ok()),
+        external_ids: db::ExternalIds {
+            stremio_live_channel_id: Some(stremio_channel_id.to_owned()),
+            ..Default::default()
+        },
+        program_kind: video
+            .genres
+            .iter()
+            .find_map(|genre| crate::iptv::parse_program_kind(genre))
+            .or_else(|| {
+                channel
+                    .program_kind
+                    .clone()
+            }),
+        ..Default::default()
+    };
+    if let Some(thumbnail) = &video.thumbnail {
+        media.set_image(db::ImageKind::Primary, thumbnail.clone());
+    }
+    Some(media)
 }
 
 #[async_trait]
@@ -391,11 +689,34 @@ impl MetaAddon for StremioAddon {
         _config: &crate::api::ServerConfiguration,
     ) -> Result<Option<db::Media>> {
         let svc = self.service()?;
-        stremio_meta_fetch(&svc, media, ctx, &self.medias_cache).await
+        stremio_meta_fetch(&svc, media, ctx, &self.medias_cache, &self.failed).await
+    }
+
+    fn on_meta_fetch_timeout(&self, media: &db::Media) {
+        // `tokio::time::timeout` dropped our in-flight fetch before it could
+        // record its own failure (see `fetch_and_cache_meta`) — record it
+        // here instead, or every other season/episode of this series will
+        // independently retry the identical request that just timed out.
+        if let Some(meta_id) = stremio_meta_lookup_id(media) {
+            self.failed
+                .lock()
+                .unwrap()
+                .insert(meta_id);
+        }
+    }
+
+    async fn rate_limit_cooldown(&self) -> std::time::Duration {
+        common::addon_rate_limit(self.addon_id)
+            .remaining_cooldown()
+            .await
     }
 
     fn on_series_done(&self, meta_id: &str) {
         self.medias_cache
+            .lock()
+            .unwrap()
+            .remove(meta_id);
+        self.failed
             .lock()
             .unwrap()
             .remove(meta_id);
@@ -416,8 +737,17 @@ impl TreeAddon for StremioAddon {
         match root.kind {
             db::MediaKind::Series => {
                 let svc = self.service()?;
-                let meta_arc =
-                    fetch_and_cache_meta(&svc, root, &self.medias_cache, ctx).await?;
+                let Some(meta_arc) = fetch_and_cache_meta(
+                    &svc,
+                    root,
+                    &self.medias_cache,
+                    &self.failed,
+                    ctx,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
                 let seasons =
                     db::stremio_meta_seasons(&meta_arc, root.id, &root.external_ids);
                 if seasons.is_empty() {
@@ -491,6 +821,12 @@ impl TreeAddon for StremioAddon {
             _ => Ok(None),
         }
     }
+
+    async fn rate_limit_cooldown(&self) -> std::time::Duration {
+        common::addon_rate_limit(self.addon_id)
+            .remaining_cooldown()
+            .await
+    }
 }
 
 #[async_trait]
@@ -521,18 +857,54 @@ impl SubtitleAddon for StremioAddon {
     async fn subtitle_fetch(
         &self,
         media: &db::Media,
+        query: &SubtitleQuery,
         _db: &SqlitePool,
     ) -> Result<Vec<SubtitleInfo>> {
         let svc = self.service()?;
-        let subs = stremio_subtitles(&svc, media).await?;
+        let subs = stremio_subtitles(&svc, media, query).await?;
         Ok(subs
             .into_iter()
-            .map(|s| SubtitleInfo {
-                id: s.id,
-                url: Some(crate::stream::StreamDescriptor::http(s.url)),
-                lang: s.lang,
-                is_forced: false,
-                is_hi: false,
+            .map(|s| {
+                use crate::subtitle_selection::{
+                    SubtitleMarker, has_hi_marker, has_subtitle_marker,
+                };
+                let is_forced = has_subtitle_marker(
+                    s.subtitle_file_name
+                        .as_deref(),
+                    SubtitleMarker::Forced,
+                ) || has_subtitle_marker(
+                    s.title
+                        .as_deref(),
+                    SubtitleMarker::Forced,
+                );
+                let is_hi = has_hi_marker(
+                    s.subtitle_file_name
+                        .as_deref(),
+                    s.lang
+                        .as_deref(),
+                ) || has_hi_marker(
+                    s.title
+                        .as_deref(),
+                    s.lang
+                        .as_deref(),
+                );
+                SubtitleInfo {
+                    id: s.id,
+                    url: Some(crate::stream::StreamDescriptor::http(s.url)),
+                    lang: s.lang,
+                    is_forced,
+                    is_hi,
+                    // Prefer the actual release filename over the addon's
+                    // display title: filename is what release-match logic
+                    // compares against the video's own filename, and a title
+                    // like "English" would otherwise defeat that match.
+                    filename: s
+                        .subtitle_file_name
+                        .or(s.movie_release_name)
+                        .or(s.title),
+                    from_trusted: s.from_trusted,
+                    ai_translated: s.ai_translated,
+                }
             })
             .collect())
     }
@@ -664,6 +1036,7 @@ fn stremio_type_for_kind(kind: &db::MediaKind) -> Option<&'static str> {
         db::MediaKind::Track => Some("track"),
         db::MediaKind::Album => Some("album"),
         db::MediaKind::Artist => Some("artist"),
+        db::MediaKind::TvChannel | db::MediaKind::TvProgram => Some("tv"),
         _ => None,
     }
 }
@@ -690,15 +1063,6 @@ pub(crate) async fn resolve_imdb_id<A: sdks::Auth + Clone>(
             .as_deref()
             .and_then(|s| db::NonEmptyString::try_new(s.to_string()).ok());
     }
-    if ids
-        .tmdb
-        .is_none()
-    {
-        ids.tmdb = meta
-            .moviedb_id
-            .map(|n| n as i64);
-    }
-
     // AIO resolve: the addon may map its own ID to an IMDB ID.
     if ids
         .imdb
@@ -810,7 +1174,7 @@ async fn manifest_meta_type_fallback(
 
     for candidate in candidates {
         let alt_type = sdks::stremio::MediaType::Other(candidate);
-        if let Ok(meta) = svc
+        if let Ok(Some(meta)) = svc
             .get_meta(alt_type, meta_id.to_string())
             .await
         {
@@ -820,20 +1184,13 @@ async fn manifest_meta_type_fallback(
     None
 }
 
-/// Fetch the raw Stremio `Meta` for `media`, storing it in `cache` keyed by
-/// the series-level lookup id. Returns the cached `Arc` immediately if present.
-async fn fetch_and_cache_meta(
-    svc: &stremio_service::StremioService,
-    media: &db::Media,
-    cache: &std::sync::Mutex<
-        std::collections::HashMap<String, Arc<sdks::stremio::Meta>>,
-    >,
-    ctx: &AppContext,
-) -> Result<Arc<sdks::stremio::Meta>> {
-    // For Season/Episode, the series meta is cached under the series' ID.
-    // Prefer grandparent lookup so Seasons/Episodes with empty own external_ids
-    // still resolve to the correct cache entry.
-    let meta_id: String = media
+/// The cache/failure-tracking key for `media`: the series-level lookup id.
+/// For Season/Episode, prefer the grandparent so items with empty own
+/// external_ids still resolve to the correct series entry. Shared by
+/// `fetch_and_cache_meta` and `on_meta_fetch_timeout` so both agree on
+/// exactly the same key for the same media.
+fn stremio_meta_lookup_id(media: &db::Media) -> Option<String> {
+    media
         .grandparent
         .as_deref()
         .and_then(|gp| {
@@ -845,6 +1202,20 @@ async fn fetch_and_cache_meta(
                 .external_ids
                 .stremio_lookup_id()
         })
+}
+
+/// Fetch the raw Stremio `Meta` for `media`, storing it in `cache` keyed by
+/// the series-level lookup id. Returns the cached `Arc` immediately if present.
+async fn fetch_and_cache_meta(
+    svc: &stremio_service::StremioService,
+    media: &db::Media,
+    cache: &std::sync::Mutex<
+        std::collections::HashMap<String, Arc<sdks::stremio::Meta>>,
+    >,
+    failed: &std::sync::Mutex<std::collections::HashSet<String>>,
+    ctx: &AppContext,
+) -> Result<Option<Arc<sdks::stremio::Meta>>> {
+    let meta_id: String = stremio_meta_lookup_id(media)
         .ok_or_else(|| anyhow!("no resolvable meta id for {}", media.id))?;
 
     if let Some(cached) = cache
@@ -853,7 +1224,20 @@ async fn fetch_and_cache_meta(
         .get(&meta_id)
         .cloned()
     {
-        return Ok(cached);
+        return Ok(Some(cached));
+    }
+
+    // The series-level fetch for this meta_id already failed once during
+    // this tree walk — don't let every other season/episode under it retry
+    // the identical failing request. Bail immediately instead.
+    if failed
+        .lock()
+        .unwrap()
+        .contains(&meta_id)
+    {
+        return Err(anyhow!(
+            "skipping {meta_id}: already failed earlier in this refresh"
+        ));
     }
 
     let series_imdb = media
@@ -872,71 +1256,113 @@ async fn fetch_and_cache_meta(
     let media_type = media
         .external_ids
         .stremio_media_type(&media.kind);
-    let meta: Arc<sdks::stremio::Meta> = if let Some(stored) = ctx
-        .store
-        .get::<sdks::stremio::Meta>(
-            media
-                .id
-                .to_string(),
-        ) {
-        stored
-    } else {
-        Arc::new(
-            match svc
-                .get_meta(media_type.clone(), meta_id.clone())
-                .await
-            {
-                Ok(m) => m,
-                // Custom-ID items (no IMDB/TMDB) have no `MediaKind`-derived type that's
-                // guaranteed correct: a DB row imported before `custom_stremio_type` was
-                // tracked (or a season/episode that never inherited it) falls back to a
-                // generic type that may not match the addon's own non-standard one (e.g.
-                // "anime"). Ask the addon's manifest what type(s) it actually serves for
-                // this ID and retry, rather than failing permanently.
-                Err(e)
-                    if is_404(&e)
-                        && is_custom
-                        && media
-                            .external_ids
-                            .custom_stremio_type
-                            .is_none() =>
-                {
-                    match manifest_meta_type_fallback(svc, &media_type, &meta_id).await
-                    {
-                        Some(m) => m,
-                        None => return Err(e),
-                    }
-                }
-                Err(e) if is_404(&e) && !is_custom => {
-                    let series_tmdb = media
-                        .grandparent
-                        .as_deref()
-                        .and_then(|gp| {
-                            gp.external_ids
-                                .tmdb
-                        });
-                    let tmdb_id = media
+    // Wrapped so every failure path below records into `failed` in one place
+    // instead of needing to remember to do it at each `return Err`/`?` site.
+    let fetch_result: Result<Option<Arc<sdks::stremio::Meta>>> = async {
+        if let Some(stored) = ctx
+            .store
+            .get::<sdks::stremio::Meta>(
+                media
+                    .id
+                    .to_string(),
+            )
+        {
+            return Ok(Some(stored));
+        }
+        Ok(match svc
+            .get_meta(media_type.clone(), meta_id.clone())
+            .await
+        {
+            Ok(m) => m,
+            // Custom-ID items (no IMDB/TMDB) have no `MediaKind`-derived type that's
+            // guaranteed correct: a DB row imported before `custom_stremio_type` was
+            // tracked (or a season/episode that never inherited it) falls back to a
+            // generic type that may not match the addon's own non-standard one (e.g.
+            // "anime"). Ask the addon's manifest what type(s) it actually serves for
+            // this ID and retry, rather than failing permanently.
+            Err(e)
+                if is_404(&e)
+                    && is_custom
+                    && media
                         .external_ids
-                        .tmdb
-                        .or(series_tmdb);
-                    if let Some(tid) = tmdb_id {
-                        svc.get_meta(media_type, format!("tmdb:{}", tid))
-                            .await?
-                    } else {
-                        return Err(e);
-                    }
+                        .custom_stremio_type
+                        .is_none() =>
+            {
+                match manifest_meta_type_fallback(svc, &media_type, &meta_id).await {
+                    Some(m) => Some(m),
+                    None => return Err(e),
                 }
-                Err(e) => return Err(e),
-            },
-        )
-    };
+            }
+            Err(e) if is_404(&e) && !is_custom => {
+                let series_tmdb = media
+                    .grandparent
+                    .as_deref()
+                    .and_then(|gp| {
+                        gp.external_ids
+                            .tmdb
+                    });
+                let tmdb_id = media
+                    .external_ids
+                    .tmdb
+                    .or(series_tmdb);
+                if let Some(tid) = tmdb_id {
+                    svc.get_meta(media_type, format!("tmdb:{}", tid))
+                        .await?
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        .map(Arc::new))
+    }
+    .await;
 
-    let arc = meta;
+    let arc = match fetch_result {
+        Ok(Some(arc)) => arc,
+        // The addon answered 200 but does not know this id (Cinemeta sends
+        // `{}`). Not an error: record it so the rest of this tree walk skips
+        // the lookup, and report "nothing to add".
+        Ok(None) => {
+            failed
+                .lock()
+                .unwrap()
+                .insert(meta_id);
+            return Ok(None);
+        }
+        Err(e) => {
+            failed
+                .lock()
+                .unwrap()
+                .insert(meta_id);
+            return Err(e);
+        }
+    };
+    // The addon answered 200 OK, but the payload itself signals failure
+    // (Stremio addons report upstream errors this way, not via HTTP status —
+    // e.g. AIO's own upstream coming back empty). Caching this into `cache`
+    // would burn a transient error in for the rest of this series' tree
+    // walk: every other season/episode would replay the exact same stale
+    // error, even seconds later once the addon has recovered. Route it
+    // through the same `failed` short-circuit as a hard failure instead —
+    // one real attempt (and one log line) per series per run, not one per
+    // episode.
+    if arc.is_error() {
+        failed
+            .lock()
+            .unwrap()
+            .insert(meta_id.clone());
+        return Err(anyhow!(
+            "{meta_id} returned an error meta: {}",
+            arc.get_name()
+                .unwrap_or_default()
+        ));
+    }
     cache
         .lock()
         .unwrap()
         .insert(meta_id, Arc::clone(&arc));
-    Ok(arc)
+    Ok(Some(arc))
 }
 
 async fn stremio_meta_fetch(
@@ -946,7 +1372,35 @@ async fn stremio_meta_fetch(
     medias_cache: &std::sync::Mutex<
         std::collections::HashMap<String, Arc<sdks::stremio::Meta>>,
     >,
+    failed: &std::sync::Mutex<std::collections::HashSet<String>>,
 ) -> Result<Option<db::Media>> {
+    // This series already failed once this tree walk. Return quietly — the
+    // original failure was already logged; every episode re-surfacing it as
+    // a fresh `error!()` just floods the log without telling anyone anything
+    // new. `Ok(None)` (not an Err) means "this addon has nothing to add",
+    // the same as an addon that never applied to this item at all.
+    //
+    // A cache hit always wins over this, checked first: a concurrent call
+    // for the same series may have already fetched successfully after this
+    // one's own failure was recorded (the two can race, since permits are
+    // shared across an entire batch, not scoped per series), and skipping a
+    // real, cached success because of a marker from an earlier, unrelated
+    // failure would be strictly worse than the redundant lock check.
+    if let Some(meta_id) = stremio_meta_lookup_id(media) {
+        let cached = medias_cache
+            .lock()
+            .unwrap()
+            .contains_key(&meta_id);
+        if !cached
+            && failed
+                .lock()
+                .unwrap()
+                .contains(&meta_id)
+        {
+            return Ok(None);
+        }
+    }
+
     let imdb_id = media
         .grandparent
         .as_deref()
@@ -961,7 +1415,11 @@ async fn stremio_meta_fetch(
             .clone());
     let is_custom = imdb_id.is_none();
 
-    let meta_arc = fetch_and_cache_meta(svc, media, medias_cache, ctx).await?;
+    let Some(meta_arc) =
+        fetch_and_cache_meta(svc, media, medias_cache, failed, ctx).await?
+    else {
+        return Ok(None);
+    };
 
     match media.kind {
         db::MediaKind::Movie | db::MediaKind::Series => {
@@ -981,15 +1439,11 @@ async fn stremio_meta_fetch(
                         .map(Into::into)
                         .or_else(|| imdb_id.map(Into::into));
             }
-            if meta_patched.is_error() {
-                warn!(
-                    id = %media.id,
-                    error_title = %meta_patched.get_name().unwrap_or_default(),
-                    error_description = %meta_patched.description.as_deref().unwrap_or(""),
-                    "meta addon returned an error, skipping"
-                );
-                return Ok(None);
-            }
+            // No `is_error()` check needed here: `fetch_and_cache_meta` never
+            // returns (or caches) an error-shaped meta — it converts those to
+            // an `Err` before either the cache-hit or fresh-fetch path can
+            // hand one back, so `meta_patched` is always a genuine success by
+            // the time it reaches here.
             let mut found =
                 db::Media::try_from(meta_patched.clone()).map_err(|e| anyhow!(e))?;
             // Preserve the persisted ID — try_from recomputes it from external_ids.
@@ -1042,14 +1496,25 @@ async fn stremio_meta_fetch(
             // Locate just this episode's video entry. Materialising the whole
             // season here and discarding all but one row made a season of N
             // episodes cost O(N^2) to refresh.
+            let Some(episode_idx) = media.idx else {
+                return Ok(None);
+            };
             let Some(meta_ep) = meta_arc
                 .videos
-                .as_ref()
+                .as_deref()
                 .and_then(|v| {
-                    v.iter()
-                        .find(|e| {
-                            e.episode == media.idx && e.season == media.parent_idx
-                        })
+                    match_episode_video(
+                        v,
+                        season_idx,
+                        episode_idx,
+                        &media.title,
+                        media
+                            .released_at
+                            .map(|d| d.date()),
+                        media
+                            .external_ids
+                            .tvdb,
+                    )
                 })
             else {
                 return Ok(None);
@@ -1061,6 +1526,37 @@ async fn stremio_meta_fetch(
                 season_idx,
                 &series_external_ids,
             )?;
+            // The matched video can sit at a different number when the addon
+            // splits or merges episodes differently from where this episode
+            // came from (e.g. TMDB vs IMDb double episodes). Keep our own
+            // numbering; only the video id and metadata come from the addon.
+            found.idx = media.idx;
+            // Same for the TVDB id: ours names this episode, the matched
+            // video's names whatever we matched, and a wrong match stored
+            // over ours would be trusted as the match next time.
+            if media
+                .external_ids
+                .tvdb
+                .is_some()
+            {
+                found
+                    .external_ids
+                    .tvdb = media
+                    .external_ids
+                    .tvdb;
+            }
+            // And for the Stremio id, when the episode already has one: a
+            // TMDB episode gets it from Cinemeta by its TVDB id, in the
+            // numbering stream addons read, which this addon's list (and
+            // this match) need not follow.
+            if let Some(id) = &media
+                .external_ids
+                .custom_stremio_id
+            {
+                found
+                    .external_ids
+                    .custom_stremio_id = Some(id.clone());
+            }
             let relations = build_episode_relations(media, meta_ep);
             if !relations.is_empty() {
                 found.relations = Some(relations);
@@ -1068,6 +1564,228 @@ async fn stremio_meta_fetch(
             Ok(Some(found))
         }
         _ => Ok(None),
+    }
+}
+
+/// Finds the addon video for the episode we know as `season`x`episode`.
+///
+/// Our episode list may come from a different source than the addon's (TMDB
+/// vs Cinemeta/IMDb), and the two don't always agree on numbering: TMDB merges
+/// some double episodes that IMDb keeps as two parts, so everything after the
+/// merge sits one number lower than the addon's video for it. Matching on the
+/// number alone pins the wrong video id, and with it the wrong streams.
+///
+/// So the number is only trusted when nothing contradicts it. In order:
+/// 1. the video carrying our TVDB episode id, in any season, when we have
+///    one (TMDB episodes get theirs when their season is listed);
+/// 2. the video at the same number, if its title matches ours;
+/// 3. the first video in the season whose title matches ours, ignoring part
+///    suffixes like "(1)" (a merged episode maps to its first part). It has
+///    to agree with our air date too, unless it is the only video in the
+///    season with that title;
+/// 4. the first video that aired on our air date, but only when the video at
+///    our number is clearly a different airing and the season's dates are
+///    actually distinct (some addons stamp a whole season with one date);
+/// 5. the video at the same number, as before.
+fn match_episode_video<'a>(
+    videos: &'a [sdks::stremio::Episode],
+    season: i64,
+    episode: i64,
+    title: &str,
+    aired: Option<chrono::NaiveDate>,
+    tvdb: Option<i64>,
+) -> Option<&'a sdks::stremio::Episode> {
+    // Anywhere in the series: the addon can file the episode under another
+    // season than ours, and the id names it regardless of its number.
+    if let Some(v) = tvdb.and_then(|id| {
+        videos
+            .iter()
+            .find(|v| v.tvdb_id == Some(id))
+    }) {
+        return Some(v);
+    }
+    let in_season: Vec<&sdks::stremio::Episode> = videos
+        .iter()
+        .filter(|v| v.season == Some(season))
+        .collect();
+    let by_index = in_season
+        .iter()
+        .copied()
+        .find(|v| v.episode == Some(episode));
+    let video_date = |v: &sdks::stremio::Episode| {
+        v.released
+            .map(|d| d.date_naive())
+    };
+
+    // A date shared by more than two videos isn't an air date anyone can
+    // match on (two is a double episode aired the same night).
+    let mut per_date: std::collections::HashMap<chrono::NaiveDate, usize> =
+        std::collections::HashMap::new();
+    for d in in_season
+        .iter()
+        .filter_map(|v| video_date(v))
+    {
+        *per_date
+            .entry(d)
+            .or_default() += 1;
+    }
+    let dates_usable = per_date
+        .values()
+        .all(|&n| n <= 2);
+    let near = |v: &sdks::stremio::Episode| match (aired, video_date(v)) {
+        (Some(a), Some(d)) => {
+            (a - d)
+                .num_days()
+                .abs()
+                <= 1
+        }
+        _ => false,
+    };
+    let first = |matches: Vec<&'a sdks::stremio::Episode>| {
+        matches
+            .into_iter()
+            .min_by_key(|v| v.episode)
+    };
+
+    let key = episode_title_key(title);
+    if !key.is_empty() {
+        let title_of = |v: &sdks::stremio::Episode| {
+            v.get_name()
+                .map(|n| episode_title_key(&n))
+                .unwrap_or_default()
+        };
+        if let Some(v) = by_index.filter(|v| title_of(v) == key) {
+            return Some(v);
+        }
+        // A title match elsewhere still has to agree with the air date when
+        // there is one to check against, so repeated placeholder titles
+        // ("TBA") can't pull an episode onto a different airing.
+        //
+        // A real title that only one video in the season carries needs no
+        // such backing. Sources can disagree on air dates for a whole season
+        // (each following a different country's run, for instance), and
+        // insisting on the date there throws away every title match and pins
+        // the video at our number, which is a different episode.
+        let titled: Vec<_> = in_season
+            .iter()
+            .copied()
+            .filter(|v| title_of(v) == key)
+            .collect();
+        let unique_title = titled.len() == 1 && is_distinctive_title(title);
+        let matches: Vec<_> = titled
+            .into_iter()
+            .filter(|v| {
+                unique_title
+                    || !dates_usable
+                    || aired.is_none()
+                    || video_date(v).is_none()
+                    || near(v)
+            })
+            .collect();
+        if let Some(v) = first(matches) {
+            return Some(v);
+        }
+    }
+
+    if dates_usable && !by_index.is_some_and(|v| near(v)) {
+        if let Some(a) = aired {
+            let matches: Vec<_> = in_season
+                .iter()
+                .copied()
+                .filter(|v| video_date(v) == Some(a))
+                .collect();
+            if let Some(v) = first(matches) {
+                return Some(v);
+            }
+        }
+    }
+
+    by_index
+}
+
+/// Normalises an episode title for matching across sources: case, punctuation
+/// and parenthesised parts ("(1)", "(a.k.a. ...)") are dropped, as are a
+/// trailing "Part N" and articles ("The Manager and the Salesman" vs "Manager
+/// and Salesman"), and a possessive "'s" is folded so "Ross's" and "Ross'"
+/// compare equal.
+fn episode_title_key(title: &str) -> String {
+    let mut stripped = String::with_capacity(title.len());
+    let mut depth = 0usize;
+    for c in title
+        .to_lowercase()
+        .chars()
+    {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => stripped.push(if c == '\u{2019}' { '\'' } else { c }),
+            _ => {}
+        }
+    }
+    let mut words: Vec<String> = stripped
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|w| {
+            let w = w
+                .strip_suffix("'s")
+                .unwrap_or(w);
+            w.replace('\'', "")
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() > 2
+        && words[words.len() - 2] == "part"
+        && words
+            .last()
+            .is_some_and(|w| {
+                w.chars()
+                    .all(|c| c.is_ascii_digit())
+                    || matches!(
+                        w.as_str(),
+                        "one" | "two" | "three" | "i" | "ii" | "iii"
+                    )
+            })
+    {
+        words.truncate(words.len() - 2);
+    }
+    let is_article = |w: &String| matches!(w.as_str(), "the" | "a" | "an");
+    if words
+        .iter()
+        .any(|w| !is_article(w))
+    {
+        words.retain(|w| !is_article(w));
+    }
+    words.concat()
+}
+
+/// Whether a title says which episode it is, rather than being a name a
+/// source hands out until the real one is known ("TBA", "Episode 7",
+/// "Folge 12"). Each source numbers those by itself, so they say nothing
+/// about which episode is which.
+///
+/// There is no list of such names to keep complete: a title is judged by its
+/// shape. Without a number it needs four letters; with one it needs three
+/// words besides the number. That turns away a few real titles too ("24
+/// Hours", "Us"), which only costs them what depends on this.
+fn is_distinctive_title(title: &str) -> bool {
+    let (numbers, words): (Vec<&str>, Vec<&str>) = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .partition(|token| {
+            token
+                .chars()
+                .any(|c| c.is_numeric())
+        });
+    if numbers.is_empty() {
+        let letters: usize = words
+            .iter()
+            .map(|word| {
+                word.chars()
+                    .count()
+            })
+            .sum();
+        letters >= 4
+    } else {
+        words.len() >= 3
     }
 }
 
@@ -1350,7 +2068,7 @@ async fn stremio_search(
         .await
         .unwrap_or_default();
 
-    let mut media = results
+    let mut media: Vec<db::Media> = results
         .into_iter()
         .unique_by(|m| {
             m.imdb_id
@@ -1381,6 +2099,7 @@ async fn stremio_search(
 async fn stremio_subtitles(
     svc: &stremio_service::StremioService,
     media: &db::Media,
+    query: &SubtitleQuery,
 ) -> Result<Vec<sdks::stremio::Subtitle>> {
     let (imdb_id, media_type, season, episode) = match media.kind {
         db::MediaKind::Movie => (
@@ -1410,16 +2129,26 @@ async fn stremio_subtitles(
         _ => return Err(anyhow!("subtitles not supported for {:?}", media.kind)),
     };
 
-    svc.get_subtitles(media_type, imdb_id, season, episode)
-        .await
+    svc.get_subtitles(
+        media_type,
+        imdb_id,
+        season,
+        episode,
+        query
+            .filename
+            .clone(),
+        query.video_size,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
 // Stream helpers
 // ---------------------------------------------------------------------------
 
-/// Rewrite a URL whose host is `aiostreams` to use the stremio addon's origin.
-/// AIO running in Docker uses this internal hostname; we remap it at descriptor
+/// Rewrite a URL whose host is unreachable outside the addon's own network
+/// (e.g. AIOStreams in Docker returning its internal `aiostreams` hostname) to
+/// use the stremio addon's manifest origin instead. Applied at descriptor
 /// construction time so callers never see the unresolvable internal address.
 /// Extract tracker URLs from a Stremio stream's `sources` array.
 ///
@@ -1448,6 +2177,32 @@ struct StremioStreamMetadata {
     filename: Option<String>,
     file_idx: Option<usize>,
     seeders: Option<i64>,
+}
+
+/// Headers to send when fetching a stream's URL. AIOStreams puts them at the
+/// top level of the stream; Stremio's standard place is
+/// `behaviorHints.proxyHeaders`. The top-level value wins when both name the
+/// same header, because it is the more specific answer from the addon.
+fn stream_headers(
+    top_level: &HashMap<String, String>,
+    hints: Option<&sdks::stremio::BehaviorHints>,
+    select: impl Fn(&sdks::stremio::ProxyHeaders) -> &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut headers = top_level.clone();
+    if let Some(proxy) = hints.and_then(|h| {
+        h.proxy_headers
+            .as_ref()
+    }) {
+        for (name, value) in select(proxy) {
+            if !headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    headers
 }
 
 fn stremio_stream_metadata(stream: &sdks::stremio::Stream) -> StremioStreamMetadata {
@@ -1499,7 +2254,7 @@ fn rewrite_aio_url(url: &str, manifest_url: &StremioManifestUrl) -> String {
     };
     if !parsed
         .host_str()
-        .map(|h| h.eq_ignore_ascii_case("aiostreams"))
+        .map(crate::stream::is_internal_host)
         .unwrap_or(false)
     {
         return url.to_string();
@@ -1608,12 +2363,18 @@ async fn stremio_streams(
                     })?;
                 crate::stream::StreamDescriptor::Http {
                     url: rewrite_aio_url(&url, manifest_url),
-                    request_headers: s
-                        .request_headers
-                        .clone(),
-                    response_headers: s
-                        .response_headers
-                        .clone(),
+                    request_headers: stream_headers(
+                        &s.request_headers,
+                        s.behavior_hints
+                            .as_ref(),
+                        |proxy| &proxy.request,
+                    ),
+                    response_headers: stream_headers(
+                        &s.response_headers,
+                        s.behavior_hints
+                            .as_ref(),
+                        |proxy| &proxy.response,
+                    ),
                 }
             };
             let label = match (
@@ -1672,7 +2433,12 @@ async fn stremio_streams(
                 seeders: metadata.seeders,
                 size: sd
                     .and_then(|d| d.size)
-                    .or(s.size),
+                    .or(s.size)
+                    .or_else(|| {
+                        s.behavior_hints
+                            .as_ref()
+                            .and_then(|bh| bh.video_size)
+                    }),
                 duration: s.duration,
                 subtitles: s
                     .subtitles
@@ -1710,6 +2476,7 @@ async fn stremio_streams(
                         s.id.as_deref()
                     })
                     .map(|s| s.to_lowercase()),
+                service_cached: s.cached_status(),
                 probe_data: s
                     .behavior_hints
                     .as_ref()
@@ -1718,6 +2485,11 @@ async fn stremio_streams(
                             .as_ref()
                     })
                     .map(remux_sdks::remux::MediaSourceInfo::from),
+                not_web_ready: s
+                    .behavior_hints
+                    .as_ref()
+                    .and_then(|bh| bh.not_web_ready)
+                    .unwrap_or(false),
                 ..Default::default()
             })
         })
@@ -1727,6 +2499,350 @@ async fn stremio_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_headers_fill_the_stream_descriptor_headers() {
+        use serde_json::json;
+
+        let stream: sdks::stremio::Stream = serde_json::from_value(json!({
+            "url": "https://cdn.example.com/movie.mkv",
+            "requestHeaders": {"Referer": "https://top.example/"},
+            "behaviorHints": {
+                "proxyHeaders": {
+                    "request": {
+                        "referer": "https://proxy.example/",
+                        "User-Agent": "Addon/1.0"
+                    },
+                    "response": {"Access-Control-Allow-Origin": "*"}
+                }
+            }
+        }))
+        .unwrap();
+
+        // The more specific top-level value wins, whatever the header name's case;
+        // proxyHeaders fills the rest.
+        assert_eq!(
+            stream_headers(
+                &stream.request_headers,
+                stream
+                    .behavior_hints
+                    .as_ref(),
+                |p| { &p.request }
+            ),
+            HashMap::from([
+                ("Referer".to_string(), "https://top.example/".to_string()),
+                ("User-Agent".to_string(), "Addon/1.0".to_string()),
+            ])
+        );
+        assert_eq!(
+            stream_headers(
+                &stream.response_headers,
+                stream
+                    .behavior_hints
+                    .as_ref(),
+                |p| &p.response
+            )
+            .get("Access-Control-Allow-Origin")
+            .map(String::as_str),
+            Some("*")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_epg_prunes_only_after_both_days_succeed() {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::TvChannel, "station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        let cancelled = db::Media {
+            id: Uuid::new_v4(),
+            title: "Cancelled".to_owned(),
+            kind: db::MediaKind::TvProgram,
+            parent_id: Some(channel.id),
+            external_ids: db::ExternalIds {
+                stremio_live_channel_id: Some("station:one".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let listing_program = db::Media {
+            id: Uuid::new_v4(),
+            title: "Catalog event".to_owned(),
+            external_ids: Default::default(),
+            ..cancelled.clone()
+        };
+        db::Media::upsert(
+            &pool,
+            &[channel, cancelled.clone(), listing_program.clone()],
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE media SET updated_at = '2000-01-01 00:00:00' WHERE kind = 'tv_program'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let server = httpmock::MockServer::start();
+        let service =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let started = chrono::Utc::now();
+        let today = started.date_naive();
+        let tomorrow = today + chrono::Days::new(1);
+        let today_path = format!("/catalog/tv/channels/date={today}.json");
+        let tomorrow_path = format!("/catalog/tv/channels/date={tomorrow}.json");
+        let today_mock = server.mock(|when, then| {
+            when.path(&today_path);
+            then.json_body(serde_json::json!({"metasDetailed": [{
+                "id": "station:one",
+                "videos": [{
+                    "id": "replacement",
+                    "title": "Replacement",
+                    "startTime": format!("{today}T20:00:00Z"),
+                    "endTime": format!("{today}T20:30:00Z")
+                }]
+            }]}));
+        });
+        let mut failed = server.mock(|when, then| {
+            when.path(&tomorrow_path);
+            then.status(404);
+        });
+
+        refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+            .await
+            .unwrap();
+        assert!(
+            db::Media::get_by_id(&pool, &cancelled.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        failed.delete();
+        let tomorrow_mock = server.mock(|when, then| {
+            when.path(&tomorrow_path);
+            then.json_body(serde_json::json!({"metasDetailed": []}));
+        });
+        refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+            .await
+            .unwrap();
+        assert!(
+            db::Media::get_by_id(&pool, &cancelled.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::Media::get_by_id(&pool, &listing_program.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        today_mock.assert_hits(2);
+        tomorrow_mock.assert_hits(1);
+    }
+
+    async fn guide_days_requested(served_days: u64) -> Vec<usize> {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::TvChannel, "station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        db::Media::upsert(&pool, &[channel])
+            .await
+            .unwrap();
+
+        let server = httpmock::MockServer::start();
+        let started = chrono::Utc::now();
+        let today = started.date_naive();
+        let mocks: Vec<_> = (0..=NATIVE_GUIDE_MAX_DAYS)
+            .map(|offset| {
+                let date = today + chrono::Days::new(offset);
+                let videos = if offset < served_days {
+                    serde_json::json!([{
+                        "id": format!("news-{date}"),
+                        "title": "News",
+                        "startTime": format!("{date}T20:00:00Z"),
+                        "endTime": format!("{date}T20:30:00Z")
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                server.mock(|when, then| {
+                    when.path(format!("/catalog/tv/channels/date={date}.json"));
+                    then.json_body(serde_json::json!({"metasDetailed": [{
+                        "id": "station:one",
+                        "videos": videos
+                    }]}));
+                })
+            })
+            .collect();
+        let service =
+            stremio_service::StremioService::from_url(&server.base_url()).unwrap();
+        let total =
+            refresh_dated_guides(&pool, &service, &[("channels", false)], started)
+                .await
+                .unwrap();
+        assert_eq!(total as u64, served_days.min(NATIVE_GUIDE_MAX_DAYS));
+        mocks
+            .iter()
+            .map(|mock| mock.hits())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn native_epg_reads_ahead_until_a_day_has_no_programmes() {
+        assert_eq!(guide_days_requested(3).await, vec![1, 1, 1, 1, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn native_epg_reads_at_most_a_week_ahead() {
+        assert_eq!(guide_days_requested(30).await, vec![1, 1, 1, 1, 1, 1, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn native_epg_import_keeps_programmes_on_enabled_channels() {
+        let pool = db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        db::migrate(&pool)
+            .await
+            .unwrap();
+        let channel_id = |id| common::stable_media_uuid(&db::MediaKind::TvChannel, id);
+        let channel = db::Media {
+            id: channel_id("station:one"),
+            title: "One".to_owned(),
+            kind: db::MediaKind::TvChannel,
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled = db::Media {
+            id: channel_id("station:disabled"),
+            title: "Disabled".to_owned(),
+            enabled: false,
+            ..channel.clone()
+        };
+        db::Media::upsert(&pool, &[channel.clone(), disabled])
+            .await
+            .unwrap();
+        let programme = serde_json::json!({
+            "id": "evening-news",
+            "title": "Evening News",
+            "startTime": "2099-11-30T21:00:00+01:00",
+            "endTime": "2099-11-30T21:30:00+01:00",
+            "genres": ["news"]
+        });
+        let undated =
+            serde_json::json!({"id": "undated", "title": "No programme times"});
+        let guide: Vec<sdks::stremio::GuideChannel> =
+            serde_json::from_value(serde_json::json!([
+                {"id": "station:one", "videos": [programme, undated]},
+                {"id": "station:disabled", "videos": [programme]},
+                {"id": "station:unknown", "videos": [programme]},
+            ]))
+            .unwrap();
+        assert_eq!(
+            import_guide_programs(&pool, guide.clone())
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            import_guide_programs(&pool, guide)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+
+        let programs = db::Media::get_by_filter(
+            &pool,
+            &db::MediaFilter {
+                kind: Some(vec![db::MediaKind::TvProgram]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        assert_eq!(programs.len(), 1);
+        let programme = &programs[0];
+        assert_eq!(programme.parent_id, Some(channel.id));
+        assert_eq!(programme.title, "Evening News");
+        assert_eq!(
+            programme
+                .live_start
+                .unwrap()
+                .to_string(),
+            "2099-11-30 20:00:00"
+        );
+        assert_eq!(
+            programme
+                .live_end
+                .unwrap()
+                .to_string(),
+            "2099-11-30 20:30:00"
+        );
+        assert_eq!(programme.program_kind, Some(db::ProgramKind::News));
+        assert_eq!(
+            programme.candidate_ids(None),
+            vec!["station:one".to_owned()]
+        );
+        assert!(
+            db::Media::find_existing_id_by_ext(&pool, programme)
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn string_resources_inherit_manifest_types_and_id_prefixes() {
+        let manifest: sdks::stremio::Manifest =
+            serde_json::from_value(serde_json::json!({
+                "id": "test", "name": "Test", "version": "1.0.0",
+                "resources": [
+                    "meta",
+                    { "name": "stream", "types": ["movie"] }
+                ],
+                "types": ["movie", "series"],
+                "idPrefixes": ["tt", "tmdb:"]
+            }))
+            .unwrap();
+
+        let (resources, _) = parse_manifest_info(&manifest);
+        let meta = resources
+            .iter()
+            .find(|r| r.name == ResourceType::Meta)
+            .unwrap();
+        assert_eq!(
+            meta.id_prefixes,
+            Some(vec!["tt".to_string(), "tmdb:".to_string()])
+        );
+        assert_eq!(meta.types, vec!["movie".to_string(), "series".to_string()]);
+
+        let stream = resources
+            .iter()
+            .find(|r| r.name == ResourceType::Stream)
+            .unwrap();
+        assert_eq!(stream.id_prefixes, None);
+    }
 
     #[test]
     fn stremio_torrent_metadata_uses_nested_fallbacks() {
@@ -1803,6 +2919,35 @@ mod tests {
                 .contains("manifest.json"),
             "manifest.json not stripped: {url}"
         );
+    }
+
+    #[test]
+    fn rewrite_aio_url_remaps_internal_host_to_manifest_origin() {
+        let manifest_url =
+            StremioManifestUrl::try_new("https://addon.example.com:8443/manifest.json")
+                .unwrap();
+        let rewritten =
+            rewrite_aio_url("http://aiostreams:3000/stream/foo.mkv", &manifest_url);
+        assert_eq!(rewritten, "https://addon.example.com:8443/stream/foo.mkv");
+    }
+
+    #[test]
+    fn rewrite_aio_url_remaps_private_ip_host() {
+        let manifest_url =
+            StremioManifestUrl::try_new("https://addon.example.com/manifest.json")
+                .unwrap();
+        let rewritten =
+            rewrite_aio_url("http://192.168.1.50:11470/stream/foo.mkv", &manifest_url);
+        assert_eq!(rewritten, "https://addon.example.com/stream/foo.mkv");
+    }
+
+    #[test]
+    fn rewrite_aio_url_leaves_public_host_untouched() {
+        let manifest_url =
+            StremioManifestUrl::try_new("https://addon.example.com/manifest.json")
+                .unwrap();
+        let url = "https://cdn.example.net/stream/foo.mkv";
+        assert_eq!(rewrite_aio_url(url, &manifest_url), url);
     }
 
     fn mock_manifest(server: &httpmock::MockServer) {
@@ -1936,7 +3081,10 @@ mod tests {
         let captured = server.mock(|when, then| {
             when.path("/stream/anime/fk-ep-1.json");
             then.status(200)
-                .json_body(serde_json::json!({"streams": [{"url": "https://example.com/1.mp4"}]}));
+                .json_body(serde_json::json!({"streams": [{
+                    "url": "https://example.com/1.mp4",
+                    "streamData": {"service": {"id": "torbox", "cached": true}}
+                }]}));
         });
 
         let svc =
@@ -1956,13 +3104,20 @@ mod tests {
             custom_stremio_type: Some("anime".to_string()),
             ..Default::default()
         });
-        media.grandparent = Some(Box::new(grandparent));
+        media.grandparent = Some(Arc::new(grandparent));
 
         let streams = stremio_streams(&svc, &manifest_url, &media, None, None)
             .await
             .unwrap();
 
         assert_eq!(streams.len(), 1);
+        assert_eq!(
+            streams[0]
+                .service_id
+                .as_deref(),
+            Some("torbox")
+        );
+        assert_eq!(streams[0].service_cached, Some(true));
         captured.assert();
         reconstructed.assert_hits(0);
     }
@@ -1992,7 +3147,7 @@ mod tests {
             custom_stremio_type: Some("anime".to_string()),
             ..Default::default()
         });
-        media.grandparent = Some(Box::new(grandparent));
+        media.grandparent = Some(Arc::new(grandparent));
 
         let streams = stremio_streams(&svc, &manifest_url, &media, None, None)
             .await
@@ -2000,6 +3155,546 @@ mod tests {
 
         assert_eq!(streams.len(), 1);
         reconstructed.assert();
+    }
+
+    fn season_videos(
+        season: i64,
+        rows: &[(i64, &str, &str)],
+    ) -> Vec<sdks::stremio::Episode> {
+        rows.iter()
+            .map(|(ep, name, released)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("tt0000000:{season}:{ep}"),
+                    "name": name,
+                    "season": season,
+                    "episode": ep,
+                    "released": format!("{released}T00:00:00.000Z"),
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn date(s: &str) -> Option<chrono::NaiveDate> {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+    }
+
+    /// PAW Patrol: TMDB's S2E14 "The New Pup" is Cinemeta's S2E9, and TMDB
+    /// files episodes under other seasons than Cinemeta does. The TVDB id
+    /// names the video whatever its number, title or season.
+    #[test]
+    fn match_episode_video_follows_the_tvdb_id_across_seasons() {
+        let video = |season: i64, episode: i64, name: &str, tvdb: i64| {
+            serde_json::from_value::<sdks::stremio::Episode>(serde_json::json!({
+                "id": format!("tt3121722:{season}:{episode}"),
+                "name": name,
+                "season": season,
+                "episode": episode,
+                "tvdb_id": tvdb,
+            }))
+            .unwrap()
+        };
+        let videos = vec![
+            video(2, 9, "The New Pup", 5001),
+            video(2, 14, "Pups Jungle Trouble", 5002),
+            video(3, 1, "Pups Save a Mer-Pup", 5003),
+        ];
+        let id = |season, episode, title, tvdb| {
+            match_episode_video(&videos, season, episode, title, None, Some(tvdb)).map(
+                |v| {
+                    v.id.as_str()
+                },
+            )
+        };
+        assert_eq!(id(2, 14, "The New Pup", 5001), Some("tt3121722:2:9"));
+        // Another season, and the title spelled differently.
+        assert_eq!(
+            id(2, 26, "Pups Save the Mer-Pup", 5003),
+            Some("tt3121722:3:1")
+        );
+    }
+
+    /// Cinemeta's (IMDb's) season 6 of Friends: 25 videos, with "The One That
+    /// Could Have Been" and "The One with the Proposal" in two parts each.
+    const FRIENDS_S6_VIDEOS: &[(i64, &str, &str)] = &[
+        (1, "The One After Vegas", "1999-09-23"),
+        (2, "The One Where Ross Hugs Rachel", "1999-09-30"),
+        (3, "The One With Ross' Denial", "1999-10-07"),
+        (4, "The One Where Joey Loses His Insurance", "1999-10-14"),
+        (5, "The One With Joey's Porsche", "1999-10-21"),
+        (6, "The One On The Last Night", "1999-11-04"),
+        (7, "The One Where Phoebe Runs", "1999-11-11"),
+        (8, "The One With Ross' Teeth", "1999-11-18"),
+        (9, "The One Where Ross Got High", "1999-11-25"),
+        (
+            10,
+            "The One With The Routine (a.k.a. The One With The Rockin' New Year)",
+            "1999-12-16",
+        ),
+        (11, "The One With The Apothecary Table", "2000-01-06"),
+        (12, "The One With The Joke", "2000-01-13"),
+        (13, "The One With Rachel's Sister (1)", "2000-02-03"),
+        (14, "The One Where Chandler Can't Cry (2)", "2000-02-10"),
+        (15, "The One That Could Have Been (1)", "2000-02-17"),
+        (16, "The One That Could Have Been (2)", "2000-02-17"),
+        (
+            17,
+            "The One With Unagi (a.k.a. The One With The Mix Tape)",
+            "2000-02-24",
+        ),
+        (18, "The One Where Ross Dates A Student", "2000-03-09"),
+        (19, "The One With Joey's Fridge", "2000-03-23"),
+        (20, "The One With Mac And C.H.E.E.S.E.", "2000-04-13"),
+        (21, "The One Where Ross Meets Elizabeth's Dad", "2000-04-27"),
+        (22, "The One Where Paul's The Man", "2000-05-04"),
+        (23, "The One With The Ring", "2000-05-11"),
+        (24, "The One With The Proposal (1)", "2000-05-18"),
+        (25, "The One With The Proposal (2)", "2000-05-18"),
+    ];
+
+    /// TMDB's season 6 of Friends: 23 episodes, both double episodes merged.
+    const FRIENDS_S6_TMDB: &[(i64, &str, &str)] = &[
+        (1, "The One After Vegas", "1999-09-23"),
+        (2, "The One Where Ross Hugs Rachel", "1999-09-30"),
+        (3, "The One with Ross's Denial", "1999-10-07"),
+        (4, "The One Where Joey Loses His Insurance", "1999-10-14"),
+        (5, "The One with Joey's Porsche", "1999-10-21"),
+        (6, "The One on the Last Night", "1999-11-04"),
+        (7, "The One Where Phoebe Runs", "1999-11-11"),
+        (8, "The One with Ross's Teeth", "1999-11-18"),
+        (9, "The One Where Ross Got High", "1999-11-25"),
+        (10, "The One with the Routine", "1999-12-16"),
+        (11, "The One with the Apothecary Table", "2000-01-06"),
+        (12, "The One with the Joke", "2000-01-13"),
+        (13, "The One with Rachel's Sister (1)", "2000-02-03"),
+        (14, "The One Where Chandler Can't Cry (2)", "2000-02-10"),
+        (15, "The One That Could Have Been", "2000-02-17"),
+        (16, "The One with Unagi", "2000-02-24"),
+        (17, "The One Where Ross Dates a Student", "2000-03-09"),
+        (18, "The One with Joey's Fridge", "2000-03-23"),
+        (19, "The One with Mac and C.H.E.E.S.E.", "2000-04-13"),
+        (20, "The One Where Ross Meets Elizabeth's Dad", "2000-04-27"),
+        (21, "The One Where Paul's the Man", "2000-05-04"),
+        (22, "The One with the Ring", "2000-05-11"),
+        (23, "The One with the Proposal", "2000-05-18"),
+    ];
+
+    /// Expected addon episode for each TMDB episode 1..=23.
+    const FRIENDS_S6_EXPECTED: [i64; 23] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23,
+        24,
+    ];
+
+    #[test]
+    fn match_episode_video_follows_merged_double_episodes() {
+        let videos = season_videos(6, FRIENDS_S6_VIDEOS);
+        for ((idx, title, aired), expected) in FRIENDS_S6_TMDB
+            .iter()
+            .zip(FRIENDS_S6_EXPECTED)
+        {
+            let v = match_episode_video(&videos, 6, *idx, title, date(aired), None)
+                .unwrap();
+            assert_eq!(v.episode, Some(expected), "TMDB S06E{idx:02} {title}");
+        }
+    }
+
+    #[test]
+    fn match_episode_video_falls_back_to_air_date_when_titles_differ() {
+        // e.g. titles in another language than the addon's
+        let videos = season_videos(6, FRIENDS_S6_VIDEOS);
+        for ((idx, _, aired), expected) in FRIENDS_S6_TMDB
+            .iter()
+            .zip(FRIENDS_S6_EXPECTED)
+        {
+            let v = match_episode_video(
+                &videos,
+                6,
+                *idx,
+                &format!("Episodio {idx}"),
+                date(aired),
+                None,
+            )
+            .unwrap();
+            assert_eq!(v.episode, Some(expected), "TMDB S06E{idx:02}");
+        }
+    }
+
+    /// Cinemeta's (IMDb's) season 6 of The Office: 26 videos, "Niagara" and
+    /// "The Delivery" in two parts, every one dated 2001-01-31.
+    const OFFICE_S6_VIDEOS: &[(i64, &str, i64)] = &[
+        (1, "Gossip", 796411),
+        (2, "The Meeting", 1087261),
+        (3, "The Promotion", 1112611),
+        (4, "Niagara (1)", 1112621),
+        (5, "Niagara (2)", 4077499),
+        (6, "Mafia", 1148281),
+        (7, "The Lover", 1160281),
+        (8, "Koi Pond", 1181921),
+        (9, "Double Date", 1190891),
+        (10, "Murder", 1271791),
+        (11, "Shareholder Meeting", 1271801),
+        (12, "Scott's Tots", 1319731),
+        (13, "Secret Santa", 1319741),
+        (14, "The Banker", 1511401),
+        (15, "Sabre", 1511421),
+        (16, "Manager and Salesman", 1602631),
+        (17, "The Delivery (1)", 1832421),
+        (18, "The Delivery (2)", 1511411),
+        (19, "St. Patrick's Day", 1775891),
+        (20, "New Leads", 1692591),
+        (21, "Happy Hour", 1836991),
+        (22, "Secretary's Day", 1985551),
+        (23, "Body Language", 2046171),
+        (24, "The Cover-Up", 2083471),
+        (25, "The Chump", 2121381),
+        (26, "Whistleblower", 2161041),
+    ];
+
+    /// TMDB's season 6 of The Office: 24 episodes.
+    const OFFICE_S6_TMDB: &[(i64, &str, &str)] = &[
+        (1, "Gossip", "2009-09-17"),
+        (2, "The Meeting", "2009-09-24"),
+        (3, "The Promotion", "2009-10-01"),
+        (4, "Niagara", "2009-10-08"),
+        (5, "Mafia", "2009-10-15"),
+        (6, "The Lover", "2009-10-22"),
+        (7, "Koi Pond", "2009-10-29"),
+        (8, "Double Date", "2009-11-05"),
+        (9, "Murder", "2009-11-12"),
+        (10, "Shareholder Meeting", "2009-11-19"),
+        (11, "Scott's Tots", "2009-12-03"),
+        (12, "Secret Santa", "2009-12-10"),
+        (13, "The Banker", "2010-01-21"),
+        (14, "Sabre", "2010-02-04"),
+        (15, "The Manager and the Salesman", "2010-02-11"),
+        (16, "The Delivery", "2010-03-04"),
+        (17, "St. Patrick's Day", "2010-03-11"),
+        (18, "New Leads", "2010-03-18"),
+        (19, "Happy Hour", "2010-03-25"),
+        (20, "Secretary's Day", "2010-04-22"),
+        (21, "Body Language", "2010-04-29"),
+        (22, "The Cover-Up", "2010-05-06"),
+        (23, "The Chump", "2010-05-13"),
+        (24, "Whistleblower", "2010-05-20"),
+    ];
+
+    const OFFICE_S6_EXPECTED: [i64; 24] = [
+        1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24,
+        25, 26,
+    ];
+
+    fn office_s6_videos() -> Vec<sdks::stremio::Episode> {
+        OFFICE_S6_VIDEOS
+            .iter()
+            .map(|(ep, name, tvdb)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("tt0386676:6:{ep}"),
+                    "name": name,
+                    "season": 6,
+                    "episode": ep,
+                    "tvdb_id": tvdb,
+                    "released": "2001-01-31T00:00:00.000Z",
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn match_episode_video_follows_split_hour_long_episodes_by_title() {
+        let videos = office_s6_videos();
+        for ((idx, title, aired), expected) in OFFICE_S6_TMDB
+            .iter()
+            .zip(OFFICE_S6_EXPECTED)
+        {
+            let v = match_episode_video(&videos, 6, *idx, title, date(aired), None)
+                .unwrap();
+            assert_eq!(v.episode, Some(expected), "TMDB S06E{idx:02} {title}");
+        }
+        // Every video shares one date, so with no title to go on the number stands.
+        let v =
+            match_episode_video(&videos, 6, 5, "Episodio 5", date("2009-10-15"), None)
+                .unwrap();
+        assert_eq!(v.episode, Some(5));
+    }
+
+    #[test]
+    fn match_episode_video_prefers_the_tvdb_episode_id() {
+        let videos = office_s6_videos();
+        // TMDB's TVDB ids for S06E04, E05, E16 and E24, with titles that match nothing.
+        for (idx, tvdb, expected) in [
+            (4, 1112621, 4),
+            (5, 1148281, 6),
+            (16, 1832421, 17),
+            (24, 2161041, 26),
+        ] {
+            let v = match_episode_video(&videos, 6, idx, "Episodio", None, Some(tvdb))
+                .unwrap();
+            assert_eq!(v.episode, Some(expected), "TMDB S06E{idx:02}");
+        }
+    }
+
+    #[test]
+    fn match_episode_video_keeps_the_number_without_clear_evidence() {
+        let videos = season_videos(
+            1,
+            &[
+                (1, "Pilot", "2026-09-07"),
+                (2, "TBA", "2026-09-08"),
+                (3, "TBA", "2026-09-09"),
+                (4, "TBA", "2026-09-10"),
+            ],
+        );
+        // A repeated placeholder title doesn't pull an episode to another airing.
+        let v = match_episode_video(&videos, 1, 4, "TBA", date("2026-09-10"), None)
+            .unwrap();
+        assert_eq!(v.episode, Some(4));
+        // A one-day air date skew on a daily show isn't a different episode.
+        let v =
+            match_episode_video(&videos, 1, 3, "Episodio 3", date("2026-09-08"), None)
+                .unwrap();
+        assert_eq!(v.episode, Some(3));
+        // Missing date and title: the number as before.
+        let v = match_episode_video(&videos, 1, 2, "", None, None).unwrap();
+        assert_eq!(v.episode, Some(2));
+        assert!(match_episode_video(&videos, 2, 1, "Pilot", None, None).is_none());
+    }
+
+    /// A season as a metadata addon lists it.
+    const REORDERED_SEASON_VIDEOS: &[(i64, &str, &str)] = &[
+        (1, "The Vellum Room", "2031-09-12"),
+        (2, "Salt on the Ledger", "2031-09-12"),
+        (3, "A Quiet Tariff", "2031-09-19"),
+        (4, "The Ninth Lantern", "2031-09-26"),
+        (5, "Ashes for the Surveyor", "2031-10-03"),
+        (6, "Paper Orchard", "2031-10-10"),
+        (7, "The Borrowed Winter", "2031-10-10"),
+        (8, "Harbour Without Tides", "2031-10-17"),
+        (9, "The Tin Meridian", "2031-10-24"),
+        (10, "A Lesson in Rust", "2031-11-07"),
+        (11, "Copper Sundays", "2031-11-07"),
+    ];
+
+    /// The same season as our own source lists it: another order, other air
+    /// dates throughout, and two episodes (5 and 6) the addon files elsewhere.
+    const REORDERED_SEASON_OURS: &[(i64, &str, &str)] = &[
+        (1, "The Vellum Room", "2031-08-25"),
+        (2, "Salt on the Ledger", "2031-08-25"),
+        (3, "The Ninth Lantern", "2031-09-01"),
+        (4, "A Quiet Tariff", "2031-09-08"),
+        (5, "The Pale Ferryman", "2031-09-15"),
+        (6, "Understudy to the Rain", "2031-09-15"),
+        (7, "The Paper Orchard", "2031-09-22"),
+        (8, "Harbour Without Tides", "2031-09-29"),
+        (9, "Ashes for the Surveyor", "2031-10-06"),
+        (10, "The Borrowed Winter", "2031-10-13"),
+        (11, "The Tin Meridian", "2031-10-20"),
+        (12, "A Lesson in Rust", "2031-10-27"),
+        (13, "Copper Sundays", "2031-10-27"),
+    ];
+
+    /// Expected addon episode for each of our episodes 1..=13. Episodes 5 and
+    /// 6 have no video of their title in this season, so their number stands.
+    const REORDERED_SEASON_EXPECTED: [i64; 13] =
+        [1, 2, 4, 3, 5, 6, 6, 8, 5, 7, 9, 10, 11];
+
+    #[test]
+    fn match_episode_video_follows_a_unique_title_when_air_dates_disagree() {
+        let videos = season_videos(5, REORDERED_SEASON_VIDEOS);
+        for ((idx, title, aired), expected) in REORDERED_SEASON_OURS
+            .iter()
+            .zip(REORDERED_SEASON_EXPECTED)
+        {
+            let v = match_episode_video(&videos, 5, *idx, title, date(aired), None)
+                .unwrap();
+            assert_eq!(v.episode, Some(expected), "S05E{idx:02} {title}");
+        }
+    }
+
+    #[test]
+    fn match_episode_video_keeps_the_date_check_for_repeated_and_generated_titles() {
+        let videos = season_videos(
+            1,
+            &[
+                (1, "Pilot", "2034-09-07"),
+                (2, "Clip Show", "2034-09-14"),
+                (3, "The Storm", "2034-09-21"),
+                (4, "Clip Show", "2034-09-28"),
+                (5, "Episode 6", "2034-10-05"),
+                (6, "The Calm", "2034-10-12"),
+            ],
+        );
+        // Two videos carry the title, so the air date still picks between them.
+        let v =
+            match_episode_video(&videos, 1, 3, "Clip Show", date("2034-09-28"), None)
+                .unwrap();
+        assert_eq!(v.episode, Some(4));
+        // Neither aired on our date, so the title decides nothing.
+        let v =
+            match_episode_video(&videos, 1, 3, "Clip Show", date("2034-11-30"), None)
+                .unwrap();
+        assert_eq!(v.episode, Some(3));
+        // "Episode 6" is the only video of that name, but it's a name the
+        // addon made from its own numbering, not a title to follow.
+        let v =
+            match_episode_video(&videos, 1, 6, "Episode 6", date("2034-10-12"), None)
+                .unwrap();
+        assert_eq!(v.episode, Some(6));
+    }
+
+    #[test]
+    fn is_distinctive_title_turns_away_generated_names_in_any_language() {
+        for title in [
+            "TBA",
+            "tbd",
+            "Episode 7",
+            "Épisode 12",
+            "Folge 3",
+            "Odcinek 5",
+            "Серия 3",
+            "第7話",
+            "Season 2 Episode 5",
+            "#12",
+            "7",
+            "",
+        ] {
+            assert!(!is_distinctive_title(title), "{title:?}");
+        }
+        for title in [
+            "Pilot",
+            "The Vellum Room",
+            "Chapter 7: The Reckoning",
+            "Episode of the Year",
+        ] {
+            assert!(is_distinctive_title(title), "{title:?}");
+        }
+        // Real titles of the same shape are turned away too; they keep the
+        // air date check, as before.
+        for title in ["24 Hours", "Catch-22", "Us"] {
+            assert!(!is_distinctive_title(title), "{title:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stremio_meta_fetch_pins_the_matching_video_for_a_tmdb_episode() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon = httpmock::MockServer::start();
+        let whistleblower = addon.mock(|when, then| {
+            when.path("/stream/series/tt0386676:6:26.json");
+            then.status(200)
+                .json_body(serde_json::json!({"streams": [{"url": "https://example.com/6x26.mkv"}]}));
+        });
+        let svc = stremio_service::StremioService::from_url(&addon.base_url()).unwrap();
+        let manifest_url = StremioManifestUrl::try_new(addon.base_url()).unwrap();
+
+        let meta = sdks::stremio::Meta {
+            videos: Some(office_s6_videos()),
+            ..serde_json::from_value(serde_json::json!({
+                "id": "tt0386676",
+                "imdb_id": "tt0386676",
+                "type": "series",
+                "name": "The Office",
+            }))
+            .unwrap()
+        };
+        let cache = std::sync::Mutex::new(std::collections::HashMap::from([(
+            "tt0386676".to_string(),
+            Arc::new(meta),
+        )]));
+        let failed = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        let series = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "The Office".into(),
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0386676".to_string()).ok(),
+                tmdb: Some(2316),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // TMDB's S06E24, which IMDb numbers S06E26.
+        let mut episode = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Episode,
+            title: "Whistleblower".into(),
+            idx: Some(24),
+            parent_idx: Some(6),
+            parent_id: Some(Uuid::new_v4()),
+            grandparent_id: Some(series.id),
+            released_at: date("2010-05-20").and_then(|d| d.and_hms_opt(0, 0, 0)),
+            ..Default::default()
+        };
+        episode.grandparent = Some(Arc::new(series));
+
+        let found = stremio_meta_fetch(&svc, &episode, ctx, &cache, &failed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found
+                .external_ids
+                .custom_stremio_id
+                .as_deref(),
+            Some("tt0386676:6:26")
+        );
+        assert_eq!(found.idx, Some(24));
+
+        episode
+            .external_ids
+            .merge(&found.external_ids, false);
+        let streams = stremio_streams(&svc, &manifest_url, &episode, None)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        whistleblower.assert();
+    }
+
+    #[tokio::test]
+    async fn stremio_meta_fetch_treats_an_empty_meta_response_as_no_metadata() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        // Cinemeta answers 200 `{}` for ids it does not know.
+        let addon = httpmock::MockServer::start();
+        let unknown = addon.mock(|when, then| {
+            when.path("/meta/series/tt0000001.json");
+            then.status(200)
+                .json_body(serde_json::json!({}));
+        });
+        let svc = stremio_service::StremioService::from_url(&addon.base_url()).unwrap();
+        let cache = std::sync::Mutex::new(std::collections::HashMap::new());
+        let failed = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        let series = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: "Unknown".into(),
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt0000001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let found = stremio_meta_fetch(&svc, &series, ctx, &cache, &failed)
+            .await
+            .unwrap();
+        assert!(found.is_none());
+        unknown.assert();
+        // A second item under the same series does not ask the addon again.
+        assert!(
+            stremio_meta_fetch(&svc, &series, ctx, &cache, &failed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        unknown.assert_hits(1);
     }
 
     #[test]

@@ -1,33 +1,109 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
+use remux_sdks::remux::PlayMethod;
 use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default)]
-pub struct PlaybackStartedInfo {
+pub struct PlaybackContext {
     pub user_id: Uuid,
     pub media_id: Uuid,
-    pub session_id: String,
-    pub position_ticks: i64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PlaybackProgressInfo {
-    pub user_id: Uuid,
-    pub media_id: Uuid,
-    pub session_id: String,
     pub position_ticks: i64,
     pub is_paused: bool,
+    pub played: bool,
+    pub session_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub client_name: String,
+    pub remote_endpoint: Option<String>,
+    pub media_source_id: Option<String>,
+    pub play_method: Option<PlayMethod>,
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_index: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PlaybackStoppedInfo {
-    pub user_id: Uuid,
-    pub media_id: Uuid,
-    pub session_id: String,
-    pub position_ticks: i64,
-    pub played: bool,
+impl PlaybackContext {
+    pub fn from_parts(
+        session: &crate::db::auth::AuthSession,
+        data: &remux_sdks::remux::PlaybackInfo,
+        playback: Option<&crate::playback_session::PlaybackSession>,
+        play_session_id: Option<&str>,
+    ) -> Self {
+        Self {
+            session_id: play_session_id
+                .map(str::to_owned)
+                .or_else(|| {
+                    data.play_session_id
+                        .clone()
+                })
+                .or_else(|| {
+                    playback.map(|p| {
+                        p.play_session_id
+                            .clone()
+                    })
+                })
+                .unwrap_or_default(),
+            device_id: session
+                .device
+                .id
+                .clone(),
+            device_name: session
+                .device
+                .name
+                .clone(),
+            client_name: session
+                .device
+                .app_name
+                .clone(),
+            remote_endpoint: session
+                .device
+                .remote_ip
+                .clone(),
+            media_source_id: data
+                .media_source_id
+                .clone()
+                .or_else(|| {
+                    playback.and_then(|p| {
+                        p.media_source_id
+                            .clone()
+                    })
+                }),
+            play_method: playback
+                .and_then(|p| {
+                    p.play_method
+                        .as_deref()
+                })
+                .and_then(|m| {
+                    m.parse()
+                        .ok()
+                })
+                .or_else(|| {
+                    data.play_method
+                        .clone()
+                }),
+            audio_stream_index: data
+                .audio_stream_index
+                .or_else(|| playback.and_then(|p| p.audio_stream_index)),
+            subtitle_stream_index: data
+                .subtitle_stream_index
+                .or_else(|| playback.and_then(|p| p.subtitle_stream_index)),
+            ..Default::default()
+        }
+    }
+}
+
+/// Every client progress report, kept separate from PlaybackProgress because
+/// that signal intentionally represents pause and resume transitions for
+/// integrations.
+#[derive(Debug, Clone)]
+pub struct PlaybackPosition {
+    pub context: PlaybackContext,
+    pub reported_at: Instant,
+    pub video_is_copied: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +128,14 @@ pub struct MarkFavoriteInfo {
 pub struct UnmarkFavoriteInfo {
     pub user_id: Uuid,
     pub media_id: Uuid,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserFlagChangedInfo {
+    pub user_id: Uuid,
+    pub media_id: Uuid,
+    pub flag: crate::db::UserFlag,
+    pub on: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,15 +173,30 @@ pub struct RemoteCommandInfo {
     pub data: serde_json::Value,
 }
 
+/// A task finished running. Not sent for a task that was stopped.
+#[derive(Debug, Clone)]
+pub struct TaskCompletedInfo {
+    pub task_key: String,
+    pub task_name: String,
+    pub category: String,
+    pub status: crate::db::TaskResultStatus,
+    pub start_at: chrono::NaiveDateTime,
+    pub end_at: chrono::NaiveDateTime,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
-    PlaybackStarted(PlaybackStartedInfo),
-    PlaybackProgress(PlaybackProgressInfo),
-    PlaybackStopped(PlaybackStoppedInfo),
+    PlaybackStarted(PlaybackContext),
+    /// A pause, or a resume of a paused playback, told apart by `is_paused`.
+    PlaybackProgress(PlaybackContext),
+    PlaybackPosition(PlaybackPosition),
+    PlaybackStopped(PlaybackContext),
     MarkPlayed(MarkPlayedInfo),
     MarkUnplayed(MarkUnplayedInfo),
     MarkFavorite(MarkFavoriteInfo),
     UnmarkFavorite(UnmarkFavoriteInfo),
+    UserFlagChanged(UserFlagChangedInfo),
     Rating(RatingInfo),
     UserUpdated(UserUpdatedInfo),
     UserDeleted(UserDeletedInfo),
@@ -106,17 +205,20 @@ pub enum Event {
     RemotePlay(RemotePlayInfo),
     RemotePlaystate(RemotePlaystateInfo),
     RemoteCommand(RemoteCommandInfo),
+    TaskCompleted(TaskCompletedInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventType {
     PlaybackStarted,
     PlaybackProgress,
+    PlaybackPosition,
     PlaybackStopped,
     MarkPlayed,
     MarkUnplayed,
     MarkFavorite,
     UnmarkFavorite,
+    UserFlagChanged,
     Rating,
     UserUpdated,
     UserDeleted,
@@ -125,6 +227,7 @@ pub enum EventType {
     RemotePlay,
     RemotePlaystate,
     RemoteCommand,
+    TaskCompleted,
 }
 
 impl Event {
@@ -132,11 +235,13 @@ impl Event {
         match self {
             Event::PlaybackStarted(_) => EventType::PlaybackStarted,
             Event::PlaybackProgress(_) => EventType::PlaybackProgress,
+            Event::PlaybackPosition(_) => EventType::PlaybackPosition,
             Event::PlaybackStopped(_) => EventType::PlaybackStopped,
             Event::MarkPlayed(_) => EventType::MarkPlayed,
             Event::MarkUnplayed(_) => EventType::MarkUnplayed,
             Event::MarkFavorite(_) => EventType::MarkFavorite,
             Event::UnmarkFavorite(_) => EventType::UnmarkFavorite,
+            Event::UserFlagChanged(_) => EventType::UserFlagChanged,
             Event::Rating(_) => EventType::Rating,
             Event::UserUpdated(_) => EventType::UserUpdated,
             Event::UserDeleted(_) => EventType::UserDeleted,
@@ -145,6 +250,7 @@ impl Event {
             Event::RemotePlay(_) => EventType::RemotePlay,
             Event::RemotePlaystate(_) => EventType::RemotePlaystate,
             Event::RemoteCommand(_) => EventType::RemoteCommand,
+            Event::TaskCompleted(_) => EventType::TaskCompleted,
         }
     }
 }
@@ -237,7 +343,7 @@ impl Signals {
     }
 }
 
-fn backoff_seconds(attempt: u32) -> u64 {
+pub(crate) fn backoff_seconds(attempt: u32) -> u64 {
     (30 * 2u64.pow(
         attempt
             .saturating_sub(1)

@@ -4,16 +4,14 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Context;
 use axum::{
     Json,
-    body::Bytes,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::header,
-    response::{IntoResponse, Redirect},
+    response::IntoResponse,
 };
 use axum_extra::extract::Query;
 use http::StatusCode;
 use remux_macros::{delete, get, post};
 use serde::Deserialize;
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
@@ -31,18 +29,73 @@ use remux_sdks::remux::Username;
 use super::{
     items::{ItemsQueryResultBuilder, get_items, item, items, items_flat},
     mock_items,
-    shows::livetv_view_item,
+    shows::{livetv_view_item, next_up_candidates},
 };
+
+async fn active_metadata_languages(
+    state: &AppState,
+) -> std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage> {
+    let server = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    db::active_metadata_languages(
+        &state
+            .ctx
+            .db,
+        server
+            .preferred_metadata_language
+            .as_deref(),
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// After a configuration save: when it makes a metadata language active,
+/// run a full metadata refresh to fetch it.
+async fn after_metadata_language_change(
+    state: &AppState,
+    before: &std::collections::BTreeSet<remux_sdks::remux::MetadataLanguage>,
+) {
+    state
+        .ctx
+        .store
+        .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
+    let after = active_metadata_languages(state).await;
+    let added: Vec<_> = after
+        .difference(before)
+        .collect();
+    if !added.is_empty() {
+        tracing::info!(languages = ?added, "new metadata language selected, refreshing metadata");
+        let _ = state
+            .tasks
+            .run_task("RefreshAllMeta")
+            .await;
+    }
+}
 
 #[post("/users/{user_id}/configuration")]
 pub async fn user_configuration_update(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
     require_self_or_admin(user_id, &session)?;
     let target_id = user_id;
+    normalize_ordered_views(
+        &state
+            .ctx
+            .db,
+        target_id,
+        &mut payload,
+    )
+    .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
@@ -51,6 +104,7 @@ pub async fn user_configuration_update(
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -64,23 +118,36 @@ pub async fn user_configuration_update(
 pub async fn user_configuration_legacy(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Json(payload): Json<api::UserConfiguration>,
+    payload: std::result::Result<Json<api::UserConfiguration>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(mut payload) =
+        payload.context_bad_request("Invalid user configuration")?;
+    let target_id = session
+        .user
+        .id;
+    normalize_ordered_views(
+        &state
+            .ctx
+            .db,
+        target_id,
+        &mut payload,
+    )
+    .await?;
+    let languages_before = active_metadata_languages(&state).await;
     db::User::save_configuration(
         &state
             .ctx
             .db,
-        &session
-            .user
-            .id,
+        &target_id,
         &payload,
     )
     .await?;
+    after_metadata_language_change(&state, &languages_before).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Deserialize)]
-struct DisplayPrefQuery {
+pub struct DisplayPrefQuery {
     user_id: Option<Uuid>,
     client: String,
 }
@@ -672,11 +739,11 @@ pub(super) fn require_self_or_admin(
     Ok(())
 }
 
-fn build_auth_response(
-    data_dir: &std::path::Path,
+async fn build_auth_response(
+    state: &AppState,
     device: auth::Device,
     user: db::User,
-) -> Json<api::AuthenticationResult> {
+) -> Result<Json<api::AuthenticationResult>> {
     let session_info = api::SessionInfoDto {
         id: Some(
             device
@@ -721,11 +788,21 @@ fn build_auth_response(
     };
 
     let now = chrono::Utc::now();
-    let mut user_dto = api::db_user_to_dto(data_dir, user);
+    let mut user_dto = user_dto(
+        &state
+            .ctx
+            .db,
+        &state
+            .ctx
+            .config
+            .data_dir,
+        user,
+    )
+    .await?;
     user_dto.last_login_date = Some(now);
     user_dto.last_activity_date = Some(now);
 
-    Json(api::AuthenticationResult {
+    Ok(Json(api::AuthenticationResult {
         access_token: Some(
             device
                 .access_token
@@ -735,7 +812,7 @@ fn build_auth_response(
         server_id: server_id(),
         session_info: Some(session_info),
         user: Some(user_dto),
-    })
+    }))
 }
 
 #[post("/users/authenticatebyname", "/users/authenticatebyname/")]
@@ -803,7 +880,7 @@ pub async fn authenticate_with_quickconnect(
     let entry = state
         .ctx
         .store
-        .get::<QuickConnectEntry>(format!("qc:{}", body.secret))
+        .get::<QuickConnectEntry>(crate::store_keys::quick_connect(&body.secret))
         .context_unauthorized("QuickConnect request not found or expired")?;
 
     if !entry.authenticated {
@@ -843,6 +920,8 @@ pub async fn authenticate_with_quickconnect(
             .into(),
         last_activity_at: None,
         capabilities: None,
+        device_profile: None,
+        is_4k_capable: None,
         remote_ip: None,
         created_at: None,
     };
@@ -858,11 +937,11 @@ pub async fn authenticate_with_quickconnect(
     state
         .ctx
         .store
-        .delete(format!("qc:{}", body.secret));
+        .delete(crate::store_keys::quick_connect(&body.secret));
     state
         .ctx
         .store
-        .delete(format!("qc:code:{}", entry.code));
+        .delete(crate::store_keys::quick_connect_code(&entry.code));
 
     db::ActivityLog::record_ignore(
         &state
@@ -895,9 +974,9 @@ pub async fn authenticate_with_quickconnect(
 #[get("/users")]
 pub async fn users(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
-    let items = db::User::get_by_filter(
+    let users = db::User::get_by_filter(
         &state
             .ctx
             .db,
@@ -906,23 +985,21 @@ pub async fn users(
         },
     )
     .await?
-    .records
-    .into_iter()
-    .map(|x| {
-        let mut item = api::db_user_to_dto(
+    .records;
+
+    Ok(Json(
+        user_dtos(
+            &state
+                .ctx
+                .db,
             &state
                 .ctx
                 .config
                 .data_dir,
-            x,
-        );
-        //item.type_ = api::MediaType::CollectionFolder;
-        //item.collection_type = Some(api::CollectionType::Movies);
-        item
-    })
-    .collect::<Vec<api::UserDto>>();
-
-    Ok(Json(items))
+            users,
+        )
+        .await?,
+    ))
 }
 
 #[get("/users/me")]
@@ -930,13 +1007,19 @@ pub async fn users_me(
     State(state): State<AppState>,
     session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(api::db_user_to_dto(
-        &state
-            .ctx
-            .config
-            .data_dir,
-        session.user,
-    ))
+    Ok(Json(
+        user_dto(
+            &state
+                .ctx
+                .db,
+            &state
+                .ctx
+                .config
+                .data_dir,
+            session.user,
+        )
+        .await?,
+    )
     .into_response())
 }
 
@@ -946,9 +1029,10 @@ pub async fn mark_favorite(
     session: auth::AuthSession,
     Path((user_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
-    let media = MediaResolveService::resolve_item(id, &state.ctx)
-        .await?
-        .context("not found")?;
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context("not found")?;
     let ms = media
         .mark_favorite(
             &state
@@ -966,9 +1050,10 @@ pub async fn unmark_favorite(
     session: auth::AuthSession,
     Path((user_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
-    let media = MediaResolveService::resolve_item(id, &state.ctx)
-        .await?
-        .context("not found")?;
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context("not found")?;
     let ms = media
         .unmark_favorite(
             &state
@@ -986,9 +1071,10 @@ pub async fn mark_favorite_modern(
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let media = MediaResolveService::resolve_item(id, &state.ctx)
-        .await?
-        .context_not_found("Item not found")?;
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context_not_found("Item not found")?;
     let s = media
         .mark_favorite(
             &state
@@ -1006,9 +1092,10 @@ pub async fn unmark_favorite_modern(
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let media = MediaResolveService::resolve_item(id, &state.ctx)
-        .await?
-        .context_not_found("Item not found")?;
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context_not_found("Item not found")?;
     let s = media
         .unmark_favorite(
             &state
@@ -1020,39 +1107,47 @@ pub async fn unmark_favorite_modern(
     Ok(Json(api::db_state_to_dto(s, &media)).into_response())
 }
 
-#[post("/users/{user_id}/playeditems/{id}")]
-pub async fn mark_played(
-    State(state): State<AppState>,
-    session: auth::AuthSession,
-    auth::TargetUser(user): auth::TargetUser,
-    Path((_, id)): Path<(Uuid, Uuid)>,
+/// Sets or clears a remux-only mark (watchlist, ignored) for `user` and
+/// emits the signal that keeps WebSocket clients in step. Shared by the
+/// watchlist and ignore routes so neither can change the state silently.
+async fn set_user_flag(
+    state: AppState,
+    user: db::User,
+    id: Uuid,
+    flag: db::UserFlag,
+    on: bool,
 ) -> Result<impl IntoResponse> {
-    let media = MediaResolveService::resolve_item(id, &state.ctx)
-        .await?
-        .context_not_found("not found")?;
-    let server_config = db::Settings::get_config_or_default(
-        &state
-            .ctx
-            .db,
-    )
-    .await;
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context_not_found("Item not found")?;
     let ms = media
-        .mark_played(
+        .set_user_flag(
             &state
                 .ctx
                 .db,
             &user,
-            true,
-            server_config.release_date_threshold(),
+            flag,
+            on,
         )
         .await?;
     Ok(Json(api::db_state_to_dto(ms, &media)).into_response())
 }
 
+#[post("/users/{user_id}/playeditems/{id}")]
+pub async fn mark_played(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse> {
+    set_played(&state, &user, id, true).await
+}
+
 #[delete("/users/{user_id}/playeditems/{id}")]
 pub async fn unmark_played(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
@@ -1071,9 +1166,134 @@ pub async fn unmark_played(
     Ok(Json(api::db_state_to_dto(ms, &media)).into_response())
 }
 
+/// Jellyfin's generic user-data sync endpoint, distinct from the narrower
+/// `/rating` and `/userplayeditems` endpoints above: a client (e.g. the
+/// CrossWatch sync tool) restoring state from another server sends whichever
+/// fields it has in one call rather than making several separate requests.
+/// Each present field is applied independently — see
+/// `UserMediaState::apply_update` for why this must not reuse
+/// `mark_played`/`update_playback`.
+#[post("/useritems/{id}/userdata")]
+pub async fn update_item_user_data(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
+    Path(id): Path<Uuid>,
+    Json(update): Json<api::UpdateUserItemDataDto>,
+) -> Result<impl IntoResponse> {
+    handle_update_item_user_data(state, user, id, update).await
+}
+
+#[post("/users/{user_id}/items/{id}/userdata")]
+pub async fn update_item_user_data_legacy(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Json(update): Json<api::UpdateUserItemDataDto>,
+) -> Result<impl IntoResponse> {
+    handle_update_item_user_data(state, user, id, update).await
+}
+
+/// Shared by the modern and legacy `userdata` routes above.
+async fn handle_update_item_user_data(
+    state: AppState,
+    user: User,
+    id: Uuid,
+    update: api::UpdateUserItemDataDto,
+) -> Result<impl IntoResponse> {
+    let media =
+        MediaResolveService::resolve_playable_item(id, UserId(user.id), &state.ctx)
+            .await?
+            .context_not_found("not found")?;
+    if let Some(rating) = update.rating {
+        db::UserRating::try_from(rating)
+            .context_bad_request("rating must be between 0 and 10")?;
+    }
+    if update
+        .playback_position_ticks
+        .is_some_and(|t| t < 0)
+    {
+        return Err(anyhow::anyhow!(
+            "PlaybackPositionTicks must not be negative"
+        ))
+        .context_bad_request("PlaybackPositionTicks must not be negative");
+    }
+    if update
+        .play_count
+        .is_some_and(|c| c < 0)
+    {
+        return Err(anyhow::anyhow!("PlayCount must not be negative"))
+            .context_bad_request("PlayCount must not be negative");
+    }
+
+    let ms = db::UserMediaState::apply_update(
+        &state
+            .ctx
+            .db,
+        &user,
+        &media,
+        &update,
+    )
+    .await?;
+
+    if let Some(played) = update.played {
+        state
+            .ctx
+            .signals
+            .emit(if played {
+                Event::MarkPlayed(MarkPlayedInfo {
+                    user_id: user.id,
+                    media_id: media.id,
+                })
+            } else {
+                Event::MarkUnplayed(MarkUnplayedInfo {
+                    user_id: user.id,
+                    media_id: media.id,
+                })
+            });
+    }
+    if let Some(favorite) = update.is_favorite {
+        state
+            .ctx
+            .signals
+            .emit(if favorite {
+                Event::MarkFavorite(MarkFavoriteInfo {
+                    user_id: user.id,
+                    media_id: media.id,
+                })
+            } else {
+                Event::UnmarkFavorite(UnmarkFavoriteInfo {
+                    user_id: user.id,
+                    media_id: media.id,
+                })
+            });
+    }
+    if update
+        .rating
+        .is_some()
+        || update
+            .likes
+            .is_some()
+    {
+        state
+            .ctx
+            .signals
+            .emit(Event::Rating(RatingInfo {
+                user_id: user.id,
+                media_id: media.id,
+                rating: ms
+                    .rating
+                    .map(|r| r as f32),
+            }));
+    }
+
+    Ok(Json(api::db_state_to_dto(ms, &media)).into_response())
+}
+
 #[get("/users/{user_id}/groupingoptions")]
 pub async fn users_groupingoptions(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     Ok(Json::<Vec<api::SpecialViewOptionDto>>(vec![]))
@@ -1082,7 +1302,7 @@ pub async fn users_groupingoptions(
 #[post("/users/new")]
 pub async fn create_user(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Json(payload): Json<api::CreateUserByName>,
 ) -> Result<impl IntoResponse> {
     let username = payload
@@ -1143,13 +1363,19 @@ pub async fn create_user(
 
     Ok((
         StatusCode::OK,
-        Json(api::db_user_to_dto(
-            &state
-                .ctx
-                .config
-                .data_dir,
-            user,
-        )),
+        Json(
+            user_dto(
+                &state
+                    .ctx
+                    .db,
+                &state
+                    .ctx
+                    .config
+                    .data_dir,
+                user,
+            )
+            .await?,
+        ),
     )
         .into_response())
 }
@@ -1315,7 +1541,7 @@ pub async fn change_password(
 #[post("/users/{user_id}/policy")]
 pub async fn update_user_policy(
     State(state): State<AppState>,
-    session: auth::AdminSession,
+    _session: auth::AdminSession,
     Path(user_id): Path<Uuid>,
     Json(policy): Json<api::UserPolicy>,
 ) -> Result<impl IntoResponse> {
@@ -1347,8 +1573,9 @@ pub async fn update_user(
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(user_id): Path<Uuid>,
-    Json(payload): Json<api::UserDto>,
+    payload: std::result::Result<Json<api::UserDto>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
+    let Json(payload) = payload.context_bad_request("Invalid user")?;
     require_self_or_admin(user_id, &session)?;
     let mut user = db::User::get_by_id(
         &state
@@ -1362,9 +1589,31 @@ pub async fn update_user(
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context_bad_request("Invalid username")?;
     user.username = username.into_inner();
-    if let Some(config) = payload.configuration {
+    if let Some(mut config) = payload.configuration {
+        if force_default_view_order(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        {
+            config.ordered_views = user
+                .configuration
+                .as_ref()
+                .map(|c| {
+                    c.ordered_views
+                        .clone()
+                })
+                .unwrap_or_default();
+        }
+        config.keep_remux_extension_from(
+            user.configuration
+                .as_ref()
+                .map(|c| &c.0),
+        );
         user.configuration = Some(sqlx::types::Json(config));
     }
+    let languages_before = active_metadata_languages(&state).await;
     user.save(
         &state
             .ctx
@@ -1396,13 +1645,19 @@ pub async fn users_get_by_id(
             .user
             .id
     {
-        return Ok(Json(api::db_user_to_dto(
-            &state
-                .ctx
-                .config
-                .data_dir,
-            session.user,
-        ))
+        return Ok(Json(
+            user_dto(
+                &state
+                    .ctx
+                    .db,
+                &state
+                    .ctx
+                    .config
+                    .data_dir,
+                session.user,
+            )
+            .await?,
+        )
         .into_response());
     }
     if !session
@@ -1421,13 +1676,19 @@ pub async fn users_get_by_id(
     .ok_or_else(|| {
         anyhow::anyhow!("User not found").context_not_found("user not found")
     })?;
-    Ok(Json(api::db_user_to_dto(
-        &state
-            .ctx
-            .config
-            .data_dir,
-        user,
-    ))
+    Ok(Json(
+        user_dto(
+            &state
+                .ctx
+                .db,
+            &state
+                .ctx
+                .config
+                .data_dir,
+            user,
+        )
+        .await?,
+    )
     .into_response())
 }
 
@@ -1435,8 +1696,9 @@ pub async fn users_get_by_id(
 pub async fn users_items_get(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Path((user_id, id)): Path<(Uuid, Uuid)>,
+    Path((_user_id, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<api::GetItemsQuery>,
+    Query(single): Query<super::items::SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
     return Ok(Json(
         item(
@@ -1445,6 +1707,7 @@ pub async fn users_items_get(
             id,
             q.fields
                 .as_deref(),
+            !single.remux_skip_sources,
         )
         .await?
         .context_not_found("item not found")?,
@@ -1522,21 +1785,23 @@ pub async fn userviews(
 
     let mut items = libraries
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect::<Vec<api::BaseItemDto>>();
 
     // Inject a synthetic Live TV view if any enabled channels exist
-    if !channel_result?
-        .records
-        .is_empty()
-    {
+    if has_channels {
         items.push(livetv_view_item());
     }
 
     let count = items.len() as i64;
     let result = ItemsQueryResultBuilder::with_dtos(session, items, count)
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
     Ok(Json(api::BaseItemDtoQueryResult {
         items: result.items,
         total_record_count: result.total_count,
@@ -1594,35 +1859,143 @@ async fn resume_items(
             .id,
     );
     q.filters = Some(vec![api::ItemFilter::IsResumable]);
-    if q.limit
-        .is_none()
-    {
-        q.limit = Some(50);
+    let limit = *q
+        .limit
+        .get_or_insert(50);
+    let start = q
+        .start_index
+        .unwrap_or(0);
+    q.sort_by
+        .get_or_insert(vec![api::ItemSortBy::DatePlayed]);
+    q.sort_order
+        .get_or_insert(vec![api::SortOrder::Descending]);
+    let config = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    let unified = config
+        .enable_next_up_in_continue_watching
+        .unwrap_or(false)
+        && q.get_requested_item_types()
+            .contains(&api::MediaType::Episode);
+    let mut query = q.clone();
+    if unified {
+        query.start_index = None;
+        query.limit = Some(start.saturating_add(limit));
+        // The merged feed uses activity order, so the bounded prefix must too.
+        query.sort_by = Some(vec![api::ItemSortBy::DatePlayed]);
+        query.sort_order = Some(vec![api::SortOrder::Descending]);
     }
-    if q.sort_by
-        .is_none()
-    {
-        q.sort_by = Some(vec![api::ItemSortBy::DatePlayed]);
-    }
-    if q.sort_order
-        .is_none()
-    {
-        q.sort_order = Some(vec![api::SortOrder::Descending]);
-    }
-    let items = get_items(state.clone(), session.clone(), q.clone(), true)
+    let result = get_items(state.clone(), session.clone(), query, true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
-
-    Ok(Json(api::BaseItemDtoQueryResult {
-        items: items.items,
-        total_record_count: items.total_count as i64,
-        start_index: q
-            .start_index
-            .unwrap_or(0),
-        ..Default::default()
-    }))
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    let mut total = result.total_count;
+    let mut items = result.items;
+    if unified {
+        let represented = db::Media::resumable_series_ids(
+            &state
+                .ctx
+                .db,
+            session
+                .user
+                .id,
+        )
+        .await?;
+        let mut query = q.clone();
+        query.enable_resumable = Some(false);
+        let now = chrono::Utc::now();
+        let candidates = next_up_candidates(&state, &session, &query).await?;
+        let activity: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = candidates
+            .into_iter()
+            .filter(|(media, _)| {
+                media
+                    .released_at
+                    .is_some_and(|date| date.and_utc() <= now)
+                    && media
+                        .grandparent_id
+                        .is_some_and(|id| !represented.contains(&id))
+                    && q.ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&media.id))
+            })
+            .map(|(media, date)| (media.id, date))
+            .collect();
+        if !activity.is_empty() {
+            // Reuse normal request scope, policy, user data and image handling.
+            query.ids = Some(
+                activity
+                    .keys()
+                    .copied()
+                    .collect(),
+            );
+            query.filters = None;
+            // DatePlayed queries start from playback history and omit untouched
+            // episodes. Ordering is applied after the merge, not during lookup.
+            query.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
+            query.sort_order = Some(vec![api::SortOrder::Ascending]);
+            query.include_item_types = Some(vec![api::MediaType::Episode]);
+            query.start_index = None;
+            query.limit = Some(activity.len() as u32);
+            query.strict_item_filters = true;
+            if let Some(term) = query
+                .search_term
+                .as_mut()
+            {
+                if !term.starts_with("local:") {
+                    *term = format!("local:{term}");
+                }
+            }
+            let next_up = get_items(state.clone(), session, query, false)
+                .await?
+                .with_permissions()
+                .with_client_patches()
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
+                .items;
+            if q.enable_total_record_count
+                .unwrap_or(true)
+            {
+                total += next_up.len() as i64;
+            }
+            items.extend(next_up);
+        }
+        items.sort_by_key(|item| {
+            std::cmp::Reverse((
+                activity
+                    .get(&item.id)
+                    .copied()
+                    .or_else(|| {
+                        item.user_data
+                            .as_ref()
+                            .and_then(|data| data.last_played_date)
+                    }),
+                item.id,
+            ))
+        });
+        items = items
+            .into_iter()
+            .skip(start as usize)
+            .take(limit as usize)
+            .collect();
+    }
+    Ok(Json(serde_json::json!({
+        "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),
+        "TotalRecordCount": total,
+        "StartIndex": start,
+    })))
 }
 
 #[get("/users/{user_id}/items/resume")]
@@ -1644,8 +2017,8 @@ pub async fn users_items_similar(
 
 #[get("/users/{user_id}/intros")]
 pub async fn users_intros(
-    State(state): State<AppState>,
-    session: auth::AuthSession,
+    State(_state): State<AppState>,
+    _session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     Ok(Json(api::BaseItemDtoQueryResult::default()))
 }
@@ -1657,6 +2030,15 @@ pub async fn users_items_intros(
     Path((_user_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse> {
     crate::api::intro::get_intros_inner(state, session, id).await
+}
+
+#[get("/users/{user_id}/items/{id}/localtrailers")]
+pub async fn users_items_local_trailers(
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path((_user_id, id)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse> {
+    crate::api::items::local_trailers_inner(state, session, id).await
 }
 
 #[get("/useritems/resume")]
@@ -1738,7 +2120,7 @@ async fn serve_avatar_for(
 // --- GET (no auth required — matches Jellyfin behaviour) ---
 
 #[derive(Deserialize)]
-struct UserImageQuery {
+pub struct UserImageQuery {
     #[serde(rename = "userId", alias = "user_id")]
     user_id: Option<Uuid>,
     tag: Option<String>,
@@ -1826,7 +2208,7 @@ pub async fn upload_user_image(
 #[post("/users/{user_id}/images/{image_type}")]
 pub async fn upload_user_image_legacy(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
     Path((user_id, _image_type)): Path<(Uuid, String)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
@@ -1846,7 +2228,7 @@ pub async fn upload_user_image_legacy(
 #[post("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn upload_user_image_indexed(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
     Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
     image: crate::api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
@@ -1887,7 +2269,7 @@ pub async fn delete_user_image(
 #[delete("/users/{user_id}/images/{image_type}")]
 pub async fn delete_user_image_legacy(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
     Path((user_id, _image_type)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
@@ -1905,7 +2287,7 @@ pub async fn delete_user_image_legacy(
 #[delete("/users/{user_id}/images/{image_type}/{index}")]
 pub async fn delete_user_image_indexed(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
     Path((user_id, _image_type, _index)): Path<(Uuid, String, usize)>,
 ) -> Result<impl IntoResponse> {
     delete_avatar_for(
@@ -1947,6 +2329,225 @@ mod e2e_tests {
     };
     use http::header::HeaderValue;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn unified_resume_regression() {
+        use crate::api::shows::test::{insert_series_with_episodes, insert_state};
+        use chrono::{Duration, Utc};
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let mut user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+        let (mut series, mut next) =
+            insert_series_with_episodes(db, "Next", &["N1", "N2"]).await;
+        let (_, mut rewatch) =
+            insert_series_with_episodes(db, "Rewatch", &["R1", "R2"]).await;
+        let (_, mut future) =
+            insert_series_with_episodes(db, "Future", &["F1", "F2"]).await;
+        for ep in next
+            .iter_mut()
+            .chain(rewatch.iter_mut())
+            .chain(future.iter_mut())
+        {
+            ep.released_at = Some(now - Duration::days(30));
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+        // This future premiere must be excluded despite a past digital date.
+        future[1].released_at = Some(now + Duration::days(10));
+        future[1]
+            .save(db)
+            .await
+            .unwrap();
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            title: "Resume movie".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt1234567".to_string()).unwrap(),
+                ),
+                ..Default::default()
+            },
+            released_at: Some(now - Duration::days(30)),
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+        for (id, count, position, date) in [
+            (next[0].id, 1, 0, now),
+            (rewatch[0].id, 1, 100, now - Duration::days(20)),
+            (future[0].id, 1, 0, now),
+            (movie.id, 0, 100, now - Duration::days(1)),
+        ] {
+            insert_state(db, user.id, id, count, position, Some(date), Some(date))
+                .await;
+        }
+
+        // Default-off path already paginates in the database.
+        let response = server
+            .get("/users/me/items/resume?StartIndex=1&Limit=1")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            body["Items"][0]["Id"],
+            rewatch[0]
+                .id
+                .simple()
+                .to_string()
+        );
+
+        let mut config = db::Settings::get_config_or_default(db).await;
+        config.enable_next_up_in_continue_watching = Some(true);
+        config.filter_by_digital_release_date = false;
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+
+        // A genuinely untouched episode has no user_media_state row at all.
+        let response = server.get("/users/me/items/resume?Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary%2CBackdrop%2CThumb&EnableTotalRecordCount=false&MediaTypes=Video")
+            .add_header(http::header::AUTHORIZATION, auth.clone()).await;
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        assert_eq!(
+            body["Items"][0]["Id"],
+            next[1]
+                .id
+                .simple()
+                .to_string()
+        );
+        assert_eq!(body["TotalRecordCount"], 0);
+
+        insert_state(db, user.id, next[1].id, 0, 0, None, None).await;
+        sqlx::query("UPDATE user_media_state SET favorite = 1 WHERE user_id = ? AND media_id = ?")
+            .bind(user.id).bind(next[1].id).execute(db).await.unwrap();
+
+        // Sorting, bounded-page dedup, scope, user data and actual premiere gating.
+        for (query, expected) in [
+            ("Limit=1".to_string(), vec![next[1].id]),
+            ("StartIndex=1&Limit=1".to_string(), vec![movie.id]),
+            (
+                "Limit=10".to_string(),
+                vec![next[1].id, movie.id, rewatch[0].id],
+            ),
+            (format!("SeriesId={}", series.id), vec![next[1].id]),
+            (
+                format!("ParentId={}&Recursive=true", series.id),
+                vec![next[1].id],
+            ),
+            ("IsFavorite=true".to_string(), vec![next[1].id]),
+            ("IncludeItemTypes=Movie".to_string(), vec![movie.id]),
+        ] {
+            let response = server
+                .get(&format!("/users/me/items/resume?{query}"))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            let body: serde_json::Value = response.json();
+            let items = body["Items"]
+                .as_array()
+                .unwrap();
+            let ids: Vec<&str> = items
+                .iter()
+                .map(|item| {
+                    item["Id"]
+                        .as_str()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                expected
+                    .iter()
+                    .map(|id| id
+                        .simple()
+                        .to_string())
+                    .collect::<Vec<_>>(),
+                "{query}"
+            );
+            if query == "Limit=1" {
+                assert_eq!(body["TotalRecordCount"], 3);
+            }
+            for item in items {
+                if item["Id"]
+                    == next[1]
+                        .id
+                        .simple()
+                        .to_string()
+                {
+                    assert_eq!(item["UserData"]["IsFavorite"], true);
+                    assert_eq!(item["SeriesName"], "Next");
+                }
+            }
+        }
+
+        // Hide only the aggregate Next Up row.
+        for (url, count) in [
+            ("/shows/nextup".to_string(), 0),
+            (format!("/shows/nextup?SeriesId={}", series.id), 1),
+        ] {
+            let response = server
+                .get(&url)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            assert_eq!(
+                response.json::<serde_json::Value>()["Items"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+
+        // A previously watched series can become hidden by an updated policy.
+        series.certification_age = Some(18);
+        series
+            .save(db)
+            .await
+            .unwrap();
+        let mut policy = user
+            .policy
+            .as_ref()
+            .map(|p| {
+                p.0.clone()
+            })
+            .unwrap_or_default();
+        policy.max_parental_rating = Some(13);
+        user.policy = Some(sqlx::types::Json(policy));
+        user.save(db)
+            .await
+            .unwrap();
+        let response = server
+            .get(&format!("/users/me/items/resume?SeriesId={}", series.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await;
+        response.assert_status_ok();
+        assert!(
+            response.json::<serde_json::Value>()["Items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn test_authenticate_valid_credentials() {
@@ -2091,6 +2692,73 @@ mod e2e_tests {
         assert_eq!(body["ScrollDirection"], "Horizontal");
         assert_eq!(body["SortOrder"], "Ascending");
         assert_eq!(body["CustomPrefs"]["chromecastVersion"], "stable");
+    }
+
+    #[tokio::test]
+    async fn display_preferences_are_kept_per_user() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let admin = auth_header_with_token(&token);
+
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&admin).unwrap(),
+            )
+            .json(&json!({ "Name": "other", "Password": "pw" }))
+            .await;
+        let login = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "other", "Pw": "pw" }))
+            .await;
+        let other = auth_header_with_token(
+            login.json::<serde_json::Value>()["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+
+        // Both save the same id; the second save must not take the first one's row.
+        for (auth, first) in [(&admin, "resume"), (&other, "smalllibrarytiles")] {
+            server
+                .post("/displaypreferences/usersettings")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(auth).unwrap(),
+                )
+                .add_query_params(&[("client", "emby")])
+                .json(&json!({
+                    "Id": "usersettings",
+                    "RememberIndexing": false,
+                    "PrimaryImageHeight": 250,
+                    "PrimaryImageWidth": 250,
+                    "ScrollDirection": "Horizontal",
+                    "ShowBackdrop": true,
+                    "RememberSorting": false,
+                    "SortOrder": "Ascending",
+                    "ShowSidebar": false,
+                    "Client": "emby",
+                    "CustomPrefs": { "homesection0": first }
+                }))
+                .await
+                .assert_status(StatusCode::NO_CONTENT);
+        }
+
+        for (auth, first) in [(&admin, "resume"), (&other, "smalllibrarytiles")] {
+            let body: serde_json::Value = server
+                .get("/displaypreferences/usersettings")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(auth).unwrap(),
+                )
+                .add_query_params(&[("client", "emby")])
+                .await
+                .json();
+            assert_eq!(body["CustomPrefs"]["homesection0"], first);
+        }
     }
 
     #[tokio::test]
@@ -3587,5 +4255,129 @@ mod e2e_tests {
         assert_eq!(body["Configuration"]["SubtitleLanguagePreference"], "jpn");
         assert_eq!(body["Configuration"]["SubtitleMode"], "Always");
         assert_eq!(body["Configuration"]["DisplayMissingEpisodes"], true);
+    }
+}
+
+#[cfg(test)]
+mod played_items_signal_tests {
+    use crate::{
+        db,
+        integration_test::{auth_header_with_token, authenticated_server},
+    };
+    use http::header::HeaderValue;
+    use httpmock::{Method::POST, MockServer};
+    use remux_sdks::remux::{HttpWebhookConfig, WebhookDestination, WebhookEvent};
+    use sqlx::types::Json;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    /// Every mark-played route has to reach the subscribers: a client built on
+    /// `@jellyfin/sdk` marks items through `/UserPlayedItems/{id}`, the web
+    /// client through `/Users/{id}/PlayedItems/{id}`. A `UserDataSaved`
+    /// webhook must fire for both, for played and for unplayed.
+    #[tokio::test]
+    async fn every_mark_played_route_fires_user_data_saved() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            title: "Movie".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt3400001").ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let hook = MockServer::start_async().await;
+        let played = hook
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/hook")
+                    .body_contains("\"Played\":true");
+                then.status(204);
+            })
+            .await;
+        let unplayed = hook
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/hook")
+                    .body_contains("\"Played\":false");
+                then.status(204);
+            })
+            .await;
+        db::Webhook {
+            id: Uuid::new_v4(),
+            name: "played".into(),
+            enabled: true,
+            destination: Json(WebhookDestination::Http(HttpWebhookConfig {
+                url: hook.url("/hook"),
+                ..Default::default()
+            })),
+            events: Json(vec![WebhookEvent::UserDataSaved]),
+            send_all_properties: true,
+            ..Default::default()
+        }
+        .save(db)
+        .await
+        .unwrap();
+
+        let routes = [
+            format!("/users/{}/playeditems/{}", user.id, movie.id),
+            format!("/userplayeditems/{}", movie.id),
+        ];
+        let mut expected = 0;
+        for route in &routes {
+            server
+                .post(route)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .assert_status_ok();
+            server
+                .delete(route)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await
+                .assert_status_ok();
+            expected += 1;
+            // Webhooks are delivered from a spawned task.
+            for _ in 0..100 {
+                if played
+                    .hits_async()
+                    .await
+                    >= expected
+                    && unplayed
+                        .hits_async()
+                        .await
+                        >= expected
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                (
+                    played
+                        .hits_async()
+                        .await,
+                    unplayed
+                        .hits_async()
+                        .await
+                ),
+                (expected, expected),
+                "{route} did not fire UserDataSaved for played and unplayed"
+            );
+        }
     }
 }

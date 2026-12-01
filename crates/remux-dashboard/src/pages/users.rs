@@ -1,10 +1,11 @@
 use crate::{components::*, pages::streams::StreamFilterEditor, state::AppState};
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    AddonDto, AdminSetPassword, CollectionFilter, CreateUser, DeleteUser, FilterGroup,
-    FilterMatchMode, GetUserAddons, GetUsers, ListAddons, SetUserAddons, StreamFilter,
-    StreamRule, SubtitleMode, UpdateUser, UpdateUserConfiguration, UpdateUserPolicy,
-    UserConfiguration, UserDto,
+    AddonDto, AdminSetPassword, CollectionFilter, CreateUser, CultureDto, DeleteUser,
+    FilterGroup, FilterMatchMode, FilterRule, GetCultures, GetUserAddons, GetUsers,
+    ListAddons, SetUserAddons, StreamFilter, StreamRule, SubtitleMode, UpdateUser,
+    UpdateUserConfiguration, UpdateUserPolicy, UserConfiguration,
+    UserConfigurationRemux, UserDto,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,7 @@ pub fn UsersPage(app_state: AppState) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut refresh = use_signal(|| 0_u32);
     let mut form_mode: Signal<Option<UserFormMode>> = use_signal(|| None);
+    let mut confirm_delete: Signal<Option<(Uuid, String)>> = use_signal(|| None);
 
     // ID of the currently logged-in user (to disable self-delete)
     let self_id = app_state
@@ -85,7 +87,7 @@ pub fn UsersPage(app_state: AppState) -> Element {
                                     let is_admin  = user.policy.is_administrator;
                                     let user_edit = user.clone();
                                     let user_id   = user.id;
-                                    let client_del = app_state.clone();
+                                    let user_name = user.name.clone();
                                     rsx! {
                                         div { class: "flex items-center border-b border-[var(--border)] hover:bg-[var(--row-hover)] even:bg-[var(--row-stripe)] even:hover:bg-[var(--row-hover)]", key: "{user.id}",
                                             div { class: "flex-1 min-w-0 px-3 py-[10px]",
@@ -110,14 +112,7 @@ pub fn UsersPage(app_state: AppState) -> Element {
                                                     class: "btn btn-ghost",
                                                     style: "height:30px;font-size:.68rem;padding:0 10px;color:var(--error);border-color:var(--error)",
                                                     disabled: is_self,
-                                                    onclick: move |_| {
-                                                        let c = client_del.clone();
-                                                        spawn(async move {
-                                                            let _ = c.execute(DeleteUser { user_id }).await;
-                                                            let v = *refresh.peek() + 1;
-                                                            refresh.set(v);
-                                                        });
-                                                    },
+                                                    onclick: move |_| confirm_delete.set(Some((user_id, user_name.clone()))),
                                                     "Delete"
                                                 }
                                             }
@@ -128,6 +123,28 @@ pub fn UsersPage(app_state: AppState) -> Element {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some((user_id, name)) = confirm_delete.read().clone() {
+            ConfirmDialog {
+                message: format!("Are you sure you want to delete user \"{name}\"? This cannot be undone."),
+                on_confirm: {
+                    let client = app_state.clone();
+                    move |_| {
+                        let client = client.clone();
+                        confirm_delete.set(None);
+                        spawn(async move {
+                            match client.execute(DeleteUser { user_id }).await {
+                                Ok(_) => {}
+                                Err(e) => error.set(Some(format!("Failed to delete user: {e}"))),
+                            }
+                            let v = *refresh.peek() + 1;
+                            refresh.set(v);
+                        });
+                    }
+                },
+                on_cancel: move |_| confirm_delete.set(None),
             }
         }
 
@@ -197,20 +214,19 @@ pub fn UserForm(
             })
             .unwrap_or(FilterMatchMode::All)
     });
-    let fr_groups: Signal<Vec<FilterGroup>> = use_signal(|| {
+    // Collection rules (which collections the user sees) are edited apart from
+    // the media filters; they are stored together in the policy's one filter.
+    let (media_groups, collection_rules) = split_collection_rules(
         existing
             .as_ref()
             .and_then(|u| {
                 u.policy
                     .filter_rules
                     .as_ref()
-            })
-            .map(|f| {
-                f.groups
-                    .clone()
-            })
-            .unwrap_or_else(|| vec![FilterGroup::default()])
-    });
+            }),
+    );
+    let fr_groups: Signal<Vec<FilterGroup>> = use_signal(|| media_groups);
+    let cf_rules: Signal<Vec<FilterRule>> = use_signal(|| collection_rules);
     let sf_stream_match: Signal<FilterMatchMode> = use_signal(|| {
         existing
             .as_ref()
@@ -328,6 +344,37 @@ pub fn UserForm(
             })
             .unwrap_or_default()
     });
+    let mut metadata_language = use_signal(|| {
+        existing
+            .as_ref()
+            .and_then(|u| {
+                u.configuration
+                    .as_ref()
+            })
+            .and_then(|c| {
+                c.remux
+                    .as_ref()
+            })
+            .and_then(|r| {
+                r.metadata_language
+                    .as_ref()
+            })
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    });
+    let mut cultures: Signal<Vec<CultureDto>> = use_signal(Vec::new);
+    let cultures_client = app_state.clone();
+    use_effect(move || {
+        let c = cultures_client.clone();
+        spawn(async move {
+            if let Ok(list) = c
+                .execute(GetCultures)
+                .await
+            {
+                cultures.set(list);
+            }
+        });
+    });
 
     // Addon override state — edit only.
     // Each entry is (addon_id, enabled). Order is the user-defined priority.
@@ -413,6 +460,9 @@ pub fn UserForm(
         let groups_snapshot = fr_groups
             .peek()
             .clone();
+        let collection_rules_snapshot = cf_rules
+            .peek()
+            .clone();
         let match_snapshot = fr_match
             .peek()
             .clone();
@@ -443,10 +493,15 @@ pub fn UserForm(
         let subtitle_language_snapshot = subtitle_language
             .peek()
             .clone();
+        let metadata_language_snapshot = metadata_language
+            .peek()
+            .clone();
 
         saving.set(true);
         err.set(None);
         spawn(async move {
+            let groups_snapshot =
+                merge_collection_rules(groups_snapshot, collection_rules_snapshot);
             let has_rules = groups_snapshot
                 .iter()
                 .any(|g| {
@@ -541,6 +596,13 @@ pub fn UserForm(
                         } else {
                             Some(subtitle_language_snapshot)
                         };
+                    // Sent even when unset: that clears the stored language,
+                    // while an absent `remux` object keeps it.
+                    cfg.remux = Some(UserConfigurationRemux {
+                        metadata_language: metadata_language_snapshot
+                            .parse()
+                            .ok(),
+                    });
                     client
                         .execute(UpdateUserConfiguration {
                             user_id: user.id,
@@ -595,9 +657,17 @@ pub fn UserForm(
                         } else {
                             Some(subtitle_language_snapshot)
                         };
+                    if let Ok(language) = metadata_language_snapshot.parse() {
+                        cfg.remux = Some(UserConfigurationRemux {
+                            metadata_language: Some(language),
+                        });
+                    }
                     if cfg.subtitle_mode != SubtitleMode::Default
                         || cfg
                             .subtitle_language_preference
+                            .is_some()
+                        || cfg
+                            .remux
                             .is_some()
                     {
                         client
@@ -894,15 +964,53 @@ pub fn UserForm(
                 span { class: "field-hint", "ISO 639-2 language code. Leave blank to use server default." }
             }
 
+            div { class: "field",
+                label { class: "field-label", r#for: "u-metadata-lang", "Metadata Language" }
+                select {
+                    id: "u-metadata-lang",
+                    class: "field-input",
+                    value: "{metadata_language}",
+                    onchange: move |e| metadata_language.set(e.value()),
+                    option { value: "", selected: metadata_language.read().is_empty(), "Server default" }
+                    // A value set through the API that the list doesn't offer
+                    // (e.g. "pt-br") stays selectable so saving keeps it.
+                    if !metadata_language.read().is_empty()
+                        && !cultures
+                            .read()
+                            .iter()
+                            .any(|c| c.two_letter_iso_language_name == *metadata_language.read())
+                    {
+                        option { value: "{metadata_language}", selected: true, "{metadata_language}" }
+                    }
+                    for culture in cultures.read().iter() {
+                        option {
+                            value: "{culture.two_letter_iso_language_name}",
+                            selected: metadata_language.read().as_str() == culture.two_letter_iso_language_name,
+                            "{culture.display_name} ({culture.two_letter_iso_language_name})"
+                        }
+                    }
+                }
+                span { class: "field-hint",
+                    "Language of the titles, descriptions and genres this user sees and searches. Server default uses the server's metadata language."
+                }
+            }
+
             FilterRuleEditor {
                 match_mode: fr_match,
                 groups: fr_groups,
+                hidden_fields: vec!["collection_id", "collection_tag"],
+            }
+            CollectionRuleEditor {
+                rules: cf_rules,
+                hint: "Choose which collections this user sees in their library, by collection or by tag. Items in a hidden collection stay visible everywhere else.",
+                fields: vec!["collection_id", "collection_tag"],
             }
 
             div { style: "margin-top:10px",
                 StreamFilterEditor {
                     match_mode: sf_stream_match,
                     rules: sf_stream_rules,
+                    addons: all_addons,
                 }
             }
 
@@ -925,5 +1033,210 @@ pub fn UserForm(
                 }
             }
         }
+    }
+}
+
+/// Splits a policy filter into the media groups and the flat list of collection
+/// rules, so each can be edited on its own. A group left with no media rules by
+/// the split is dropped; an empty group the user added themselves is kept.
+fn split_collection_rules(
+    filter: Option<&CollectionFilter>,
+) -> (Vec<FilterGroup>, Vec<FilterRule>) {
+    let Some(filter) = filter else {
+        return (vec![FilterGroup::default()], Vec::new());
+    };
+    let is_collection = |r: &FilterRule| r.is_collection_visibility();
+    let groups: Vec<FilterGroup> = filter
+        .groups
+        .iter()
+        .filter_map(|g| {
+            let rules: Vec<FilterRule> = g
+                .rules
+                .iter()
+                .filter(|r| !is_collection(r))
+                .cloned()
+                .collect();
+            (!rules.is_empty()
+                || g.rules
+                    .is_empty())
+            .then(|| FilterGroup {
+                match_mode: g
+                    .match_mode
+                    .clone(),
+                rules,
+            })
+        })
+        .collect();
+    let collection_rules = filter
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.rules
+                .iter()
+        })
+        .filter(|r| is_collection(r))
+        .cloned()
+        .collect();
+    (
+        if groups.is_empty() {
+            vec![FilterGroup::default()]
+        } else {
+            groups
+        },
+        collection_rules,
+    )
+}
+
+/// Inverse of [`split_collection_rules`]: the collection rules go back into the
+/// policy as one extra group. The server collects them across all groups and
+/// skips groups that have no media rules, so this doesn't change media filtering.
+fn merge_collection_rules(
+    mut groups: Vec<FilterGroup>,
+    collection_rules: Vec<FilterRule>,
+) -> Vec<FilterGroup> {
+    if !collection_rules.is_empty() {
+        groups.push(FilterGroup {
+            match_mode: FilterMatchMode::All,
+            rules: collection_rules,
+        });
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remux_sdks::remux::SetOp;
+
+    fn collection(id: u128) -> FilterRule {
+        FilterRule::CollectionId {
+            op: SetOp::NotIn,
+            ids: vec![Uuid::from_u128(id)],
+        }
+    }
+
+    fn genre(name: &str) -> FilterRule {
+        FilterRule::Genre {
+            op: SetOp::In,
+            values: vec![name.to_string()],
+        }
+    }
+
+    #[test]
+    fn collection_rules_move_out_of_the_media_groups() {
+        let filter = CollectionFilter {
+            match_mode: FilterMatchMode::Any,
+            groups: vec![
+                FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![genre("Drama"), collection(1)],
+                },
+                FilterGroup {
+                    match_mode: FilterMatchMode::Any,
+                    rules: vec![collection(2)],
+                },
+            ],
+        };
+        let (groups, collections) = split_collection_rules(Some(&filter));
+        assert_eq!(
+            groups.len(),
+            1,
+            "the collection-only group moves out entirely"
+        );
+        assert_eq!(groups[0].rules, vec![genre("Drama")]);
+        assert_eq!(groups[0].match_mode, FilterMatchMode::All);
+        assert_eq!(collections, vec![collection(1), collection(2)]);
+    }
+
+    #[test]
+    fn collection_tag_rules_move_out_with_the_collection_rules() {
+        let tag = FilterRule::CollectionTag {
+            op: SetOp::In,
+            values: vec!["for:anna".to_string()],
+        };
+        let filter = CollectionFilter {
+            match_mode: FilterMatchMode::All,
+            groups: vec![FilterGroup {
+                match_mode: FilterMatchMode::All,
+                rules: vec![genre("Drama"), tag.clone(), collection(1)],
+            }],
+        };
+        let (groups, collections) = split_collection_rules(Some(&filter));
+        assert_eq!(groups[0].rules, vec![genre("Drama")]);
+        assert_eq!(collections, vec![tag, collection(1)]);
+    }
+
+    #[test]
+    fn no_filter_gives_one_empty_media_group_and_no_collection_rules() {
+        let (groups, collections) = split_collection_rules(None);
+        assert_eq!(groups, vec![FilterGroup::default()]);
+        assert!(collections.is_empty());
+
+        // Only collection rules: the media editor still gets an empty group.
+        let only_collections = CollectionFilter {
+            match_mode: FilterMatchMode::All,
+            groups: vec![FilterGroup {
+                match_mode: FilterMatchMode::All,
+                rules: vec![collection(1)],
+            }],
+        };
+        let (groups, collections) = split_collection_rules(Some(&only_collections));
+        assert_eq!(groups, vec![FilterGroup::default()]);
+        assert_eq!(collections, vec![collection(1)]);
+    }
+
+    #[test]
+    fn an_empty_group_the_user_added_is_kept() {
+        let filter = CollectionFilter {
+            match_mode: FilterMatchMode::All,
+            groups: vec![FilterGroup::default(), FilterGroup::default()],
+        };
+        let (groups, _) = split_collection_rules(Some(&filter));
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
+    fn splitting_then_merging_loses_no_rules() {
+        let filter = CollectionFilter {
+            match_mode: FilterMatchMode::All,
+            groups: vec![
+                FilterGroup {
+                    match_mode: FilterMatchMode::Any,
+                    rules: vec![genre("Drama"), genre("Comedy"), collection(1)],
+                },
+                FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![collection(2), collection(3)],
+                },
+            ],
+        };
+        let (groups, collections) = split_collection_rules(Some(&filter));
+        let merged = merge_collection_rules(groups, collections);
+        let all_rules: Vec<&FilterRule> = merged
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .collect();
+        for rule in [
+            genre("Drama"),
+            genre("Comedy"),
+            collection(1),
+            collection(2),
+            collection(3),
+        ] {
+            assert!(all_rules.contains(&&rule), "lost {rule:?}");
+        }
+        assert_eq!(all_rules.len(), 5);
+        // The media group keeps its own match mode.
+        assert_eq!(merged[0].match_mode, FilterMatchMode::Any);
+        assert_eq!(merged[0].rules, vec![genre("Drama"), genre("Comedy")]);
+    }
+
+    #[test]
+    fn merging_without_collection_rules_adds_no_group() {
+        let groups = vec![FilterGroup::default()];
+        assert_eq!(merge_collection_rules(groups.clone(), Vec::new()), groups);
     }
 }

@@ -111,6 +111,16 @@ impl Default for StreamDescriptor {
 }
 
 impl StreamDescriptor {
+    /// True only for a genuine on-disk file — reading it costs nothing beyond
+    /// local disk I/O. Every other variant (`Http`/`Rtsp`/`Torrent`/`Opendal`)
+    /// means network I/O of some form, even when proxied through our own
+    /// stream endpoint. Used to gate operations that are cheap for local files
+    /// but expensive (a full remote read) for anything else — e.g. on-demand
+    /// subtitle extraction.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     pub fn http(url: impl Into<String>) -> Self {
         Self::Http {
             url: url.into(),
@@ -121,6 +131,66 @@ impl StreamDescriptor {
 
     pub fn rtsp(url: impl Into<String>) -> Self {
         Self::Rtsp { url: url.into() }
+    }
+
+    /// The URL of an HTTP source a client can open itself: on a host it can
+    /// reach, needing no request headers only we would send.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !request_headers.is_empty() {
+            return None;
+        }
+        url::Url::parse(url)
+            .ok()?
+            .host_str()
+            .is_some_and(|host| !is_internal_host(host))
+            .then_some(url.as_str())
+    }
+
+    /// The `-headers` value ffprobe expects (`"Name: value\r\n"` lines) for a
+    /// stream whose upstream needs request headers. `None` when there are no
+    /// headers to send, so a plain HTTP source still probes with the URL alone.
+    pub fn request_headers_string(&self) -> Option<String> {
+        let Self::Http {
+            request_headers, ..
+        } = self
+        else {
+            return None;
+        };
+        if request_headers.is_empty() {
+            return None;
+        }
+        let mut headers = String::new();
+        for (name, value) in request_headers {
+            headers.push_str(name);
+            headers.push_str(": ");
+            headers.push_str(value);
+            headers.push_str("\r\n");
+        }
+        Some(headers)
+    }
+
+    /// The URL of an HLS playlist a client can open itself: an `.m3u8` it can
+    /// reach (see `client_reachable_url`). A live master playlist ffmpeg
+    /// refuses by mistake is handed to the client this way (see
+    /// `is_rejected_master_playlist`).
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        self.client_reachable_url()
+            .filter(|url| {
+                url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed
+                        .path()
+                        .to_ascii_lowercase()
+                        .ends_with(".m3u8")
+                })
+            })
     }
 
     /// Input URL/path for ffprobe and ffmpeg (server-side tools).
@@ -172,6 +242,24 @@ impl StreamDescriptor {
             }
             _ => None,
         }
+
+        // Read only until the magic-number prefix is available; servers that
+        // ignore Range must not trigger a full download.
+        let mut head = Vec::with_capacity(8);
+        while head.len() < 8 {
+            match response
+                .chunk()
+                .await
+            {
+                Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        Some(
+            !ARCHIVE_MAGIC
+                .iter()
+                .any(|magic| head.starts_with(magic)),
+        )
     }
 
     /// Instantiate the runtime service for self-contained variants.
@@ -247,6 +335,10 @@ pub struct StreamInfo {
     pub stream_addon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
+    /// Whether the upstream service confirmed this stream is cached. Missing
+    /// metadata is not a cache hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_cached: Option<bool>,
     pub seeders: Option<i64>,
     pub size: Option<i64>,
     pub duration: Option<i64>,
@@ -269,7 +361,7 @@ pub struct StreamInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nzb_url: Option<String>,
     /// Torrent info-hash for the source release (from AIOStreams streamData).
-    /// Stored independently of the descriptor so debrid Http streams can match by hash.
+    /// Stored independently of the descriptor so debrid Http streams can match and submit by hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent_info_hash: Option<String>,
     /// File index within the torrent (from AIOStreams streamData).
@@ -279,11 +371,157 @@ pub struct StreamInfo {
     /// Extracted into `db::Media.probe_data` on conversion; not persisted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_data: Option<crate::api::MediaSourceInfo>,
+    /// Stremio `behaviorHints.notWebReady`: the URL is not meant to be opened
+    /// directly by a client (it needs a proxy, headers, or a referer).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_web_ready: bool,
 }
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
+const LISTED_SIZE_PRECISION_DIVISOR: u64 = 200;
+/// ±0.005 GiB: sizes shown in GiB to two decimals ("0.68 GB") are off by up to
+/// half a step, which exceeds 1/200 below 1 GiB.
+const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
+    }
+
+    /// True when the file is fetched as it is, with no service in between:
+    /// not a torrent, not an NZB, and no debrid service named or reporting a
+    /// cache state. Such a stream is as ready to play as a confirmed cache
+    /// hit. Seeders or a torrent hash on an HTTP stream mean a torrent
+    /// fetched through a service that didn't name itself, so they count as
+    /// a service too. `usenet_indexer` doesn't: some addons fill it with the
+    /// source of any stream, plain HTTP included. Also holds on the
+    /// `to_public_json` view.
+    pub fn is_direct(&self) -> bool {
+        !self.is_p2p()
+            && self
+                .service_id
+                .is_none()
+            && self
+                .service_cached
+                .is_none()
+            && self
+                .seeders
+                .is_none()
+            && self
+                .torrent_info_hash
+                .is_none()
+            && self
+                .nzb_url
+                .is_none()
+            && self
+                .usenet_guid
+                .is_none()
+    }
+
+    /// The URL a client can open itself, or `None` when Stremio marked the
+    /// stream `notWebReady`: those URLs are for a proxy, not the client.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .client_reachable_url()
+        }
+    }
+
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        if self.not_web_ready {
+            None
+        } else {
+            self.descriptor
+                .passthrough_hls_url()
+        }
+    }
+
+    /// Redacted view for `remux.provider_info` in API responses. `descriptor`
+    /// carries provider credentials (debrid keys in the URL, IPTV
+    /// username/password, upstream request headers) that must never reach a
+    /// non-admin client — no client reads it, the only consumer is
+    /// `device_profile.rs` reading `filename` back out, which stays. A torrent
+    /// keeps only its kind and info hash (trackers can carry passkeys), so
+    /// ranking can tell it from a direct link. Internal
+    /// persistence (`db::Media.stream_info`) uses `StreamInfo`'s own
+    /// `Serialize` impl directly and keeps `descriptor` intact.
+    pub fn to_public_json(&self) -> Option<serde_json::Value> {
+        let mut value = serde_json::to_value(self).ok()?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("descriptor");
+            if let StreamDescriptor::Torrent { info_hash, .. } = &self.descriptor {
+                let torrent = StreamDescriptor::Torrent {
+                    info_hash: info_hash.clone(),
+                    file_hint: None,
+                    file_idx: None,
+                    trackers: Vec::new(),
+                };
+                obj.insert(
+                    "descriptor".to_string(),
+                    serde_json::to_value(torrent).ok()?,
+                );
+            }
+        }
+        Some(value)
+    }
+
+    /// Torrent identity used for RemuxDB lookup and submission.
+    ///
+    /// A `Torrent` descriptor is authoritative. Any other transport (notably a
+    /// debrid `Http` stream) falls back to the identity preserved from
+    /// AIOStreams `streamData.torrent`. `None` when the stream has no torrent
+    /// identity at all.
+    pub fn torrent_identity(&self) -> Option<(&str, Option<i32>)> {
+        match &self.descriptor {
+            StreamDescriptor::Torrent {
+                info_hash,
+                file_idx,
+                ..
+            } => Some((
+                info_hash.as_str(),
+                // Indices beyond i32 can't be represented in RemuxDB; treat as unknown.
+                file_idx.and_then(|i| i32::try_from(i).ok()),
+            )),
+            _ => self
+                .torrent_info_hash
+                .as_deref()
+                .map(|hash| (hash, self.torrent_file_idx)),
+        }
+    }
+
+    /// Whether a probed file of `probed_size` bytes can't be the listed one,
+    /// i.e. a resolver failover served another release. remux's own torrent
+    /// engine never fails over to another release.
+    pub fn is_other_file(&self, probed_size: Option<i64>) -> bool {
+        let (Some(listed), Some(probed)) = (
+            self.size
+                .filter(|&s| s > 0),
+            probed_size.filter(|&s| s > 0),
+        ) else {
+            return false;
+        };
+        let tolerance = (listed.max(probed) as u64 / LISTED_SIZE_PRECISION_DIVISOR)
+            .max(LISTED_SIZE_ROUNDING_FLOOR);
+        !self.is_p2p()
+            && listed.abs_diff(probed) > tolerance
+            && (probed > listed || !self.may_list_release())
+    }
+
+    /// NZBs and torrents without a file index may list the whole release,
+    /// which no file in it can exceed.
+    fn may_list_release(&self) -> bool {
+        self.usenet_guid
+            .is_some()
+            || self
+                .nzb_url
+                .is_some()
+            || matches!(self.torrent_identity(), Some((_, None)))
     }
 
     pub fn resolution_tag(&self) -> Option<String> {
@@ -293,7 +531,7 @@ impl StreamInfo {
             .or(self
                 .name
                 .as_deref())?;
-        crate::db::min_screen_size(&hunch::hunch(src)).map(|s| s.to_owned())
+        crate::db::normalized_screen_size(&hunch::hunch(src), src)
     }
 
     /// Fill an absent explicit expiry from common absolute UNIX timestamp
@@ -1295,47 +1533,48 @@ impl StreamSource for LocalSource {
         let file_size = metadata.len();
         let content_type = mime_from_path(&self.path);
 
-        let range_str = headers
+        let range_header = headers
             .get(http::header::RANGE)
             .and_then(|v| {
                 v.to_str()
                     .ok()
-            })
-            .map(str::to_owned);
+            });
 
-        if let Some(range) = range_str {
-            let (start, end) = parse_range(&range, file_size)
-                .context_bad_request("invalid Range header")?;
-            let length = end - start + 1;
+        match resolve_range(range_header, file_size) {
+            RangeRequest::Unsatisfiable => Ok(range_not_satisfiable(file_size)),
+            RangeRequest::Partial(start, end) => {
+                let length = end - start + 1;
 
-            let mut file = file;
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .context_bad_request("seek failed")?;
+                let mut file = file;
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .context_bad_request("seek failed")?;
 
-            let body = Body::from_stream(ReaderStream::new(file.take(length)));
+                let body = Body::from_stream(ReaderStream::new(file.take(length)));
 
-            Ok(Response::builder()
-                .status(http::StatusCode::PARTIAL_CONTENT)
-                .header(http::header::CONTENT_TYPE, content_type)
-                .header(http::header::CONTENT_LENGTH, length)
-                .header(http::header::ACCEPT_RANGES, "bytes")
-                .header(
-                    http::header::CONTENT_RANGE,
-                    format!("bytes {}-{}/{}", start, end, file_size),
-                )
-                .body(body)
-                .unwrap())
-        } else {
-            let body = Body::from_stream(ReaderStream::new(file));
+                Ok(Response::builder()
+                    .status(http::StatusCode::PARTIAL_CONTENT)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::CONTENT_LENGTH, length)
+                    .header(http::header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        http::header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, file_size),
+                    )
+                    .body(body)
+                    .unwrap())
+            }
+            RangeRequest::Full => {
+                let body = Body::from_stream(ReaderStream::new(file));
 
-            Ok(Response::builder()
-                .status(http::StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, content_type)
-                .header(http::header::CONTENT_LENGTH, file_size)
-                .header(http::header::ACCEPT_RANGES, "bytes")
-                .body(body)
-                .unwrap())
+                Ok(Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::CONTENT_LENGTH, file_size)
+                    .header(http::header::ACCEPT_RANGES, "bytes")
+                    .body(body)
+                    .unwrap())
+            }
         }
     }
 }
@@ -1350,7 +1589,7 @@ impl StreamSource for TorrentSource {
             .await
             .context_bad_request("failed to resolve torrent")?;
 
-        HttpSource {
+        let response = HttpSource {
             url: resolved,
             request_headers: Default::default(),
             response_headers: Default::default(),
@@ -1397,7 +1636,14 @@ pub fn parse_range(range: &str, file_size: u64) -> anyhow::Result<(u64, u64)> {
         anyhow::bail!("range end precedes its start");
     }
 
-    Ok((start, end))
+pub fn range_not_satisfiable(total: u64) -> Response {
+    Response::builder()
+        .status(http::StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CONTENT_RANGE, format!("bytes */{total}"))
+        .header(http::header::CONTENT_LENGTH, 0)
+        .body(Body::empty())
+        .unwrap()
 }
 
 pub fn mime_from_path(path: &std::path::Path) -> &'static str {
@@ -1427,26 +1673,6 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
         Some("aiff") | Some("aif") => "audio/aiff",
         _ => "application/octet-stream",
     }
-}
-
-/// Extract the `urn:btih:` info-hash from a magnet URI.
-fn extract_btih(magnet: &str) -> Option<String> {
-    url::Url::parse(magnet)
-        .ok()?
-        .query_pairs()
-        .find(|(k, _)| k == "xt")
-        .and_then(|(_, v)| {
-            v.strip_prefix("urn:btih:")
-                .map(|h| h.to_ascii_lowercase())
-        })
-}
-
-fn extract_query_param(url: &str, param: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()?
-        .query_pairs()
-        .find(|(k, _)| k == param)
-        .map(|(_, v)| v.into_owned())
 }
 
 #[cfg(test)]

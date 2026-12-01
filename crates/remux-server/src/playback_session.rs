@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -11,6 +11,11 @@ use crate::{
     playback::session::{HlsSegmentFile, TranscodeSession, TranscodeState},
 };
 use remux_sdks::remux::{PlayMethod, PlaybackInfo, QueueItem};
+
+/// Held per play session while its transcode is created: no duplicate
+/// ffmpeg, and a stop arriving meanwhile waits to find it.
+pub(crate) static TRANSCODE_CREATE_LOCKS: crate::keyed_lock::KeyedLock<String> =
+    crate::keyed_lock::KeyedLock::new();
 
 #[derive(Clone)]
 pub struct PlaybackSession {
@@ -29,6 +34,9 @@ pub struct PlaybackSession {
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
     pub play_method: Option<String>,
+    /// What a stream endpoint actually served, which also set `play_method`;
+    /// client reports must not overwrite it.
+    served: Option<ServedPlayback>,
     pub now_playing_queue: Option<Vec<QueueItem>>,
     pub playlist_item_id: Option<String>,
     pub started_at: DateTime<Utc>,
@@ -39,11 +47,121 @@ pub struct PlaybackSession {
     pub group_id: Option<Uuid>,
     /// Kind of the item being played, used to populate NowPlayingItem in session broadcasts.
     pub item_kind: Option<db::MediaKind>,
+    /// Torrent sources selected for this playback. Their leases are released
+    /// with the session, after any active HTTP response has finished reading.
+    torrents: Vec<Arc<crate::torrent::TorrentLease>>,
+}
+
+impl PlaybackSession {
+    /// What a stream endpoint served for this session, if one has recorded it.
+    pub fn served(&self) -> Option<&ServedPlayback> {
+        self.served
+            .as_ref()
+    }
+
+    /// Whether the client receives the source video without re-encoding.
+    pub fn video_is_copied(&self) -> bool {
+        match &self.served {
+            // A stream endpoint recorded what it sent: that is the answer.
+            Some(served) => served.video_copied(),
+            // Nothing recorded: believe the client, unless it says it is
+            // being transcoded.
+            None => {
+                self.play_method
+                    .as_deref()
+                    != Some("Transcode")
+            }
+        }
+    }
+
+    /// False for a transcode stub until a start or progress report names its
+    /// item.
+    pub(crate) fn is_reported(&self) -> bool {
+        !self
+            .item_id
+            .is_nil()
+    }
+}
+
+/// What a stream endpoint actually served for a playback session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServedPlayback {
+    /// The source bytes, unchanged.
+    Direct,
+    /// FFmpeg output: how each of its tracks was produced.
+    Ffmpeg {
+        video: FfmpegTrack,
+        audio: FfmpegTrack,
+    },
+}
+
+impl ServedPlayback {
+    /// Any FFmpeg output — remux included — is `Transcode` in Jellyfin's
+    /// vocabulary; clients tell Remux / Direct Stream apart via
+    /// `TranscodingInfo.IsVideoDirect` / `IsAudioDirect`.
+    ///
+    /// Unchanged source bytes are recorded as `DirectPlay`: remux only serves
+    /// the static route when direct play is offered, so a client's
+    /// `DirectStream` report is superseded by what the stream endpoint served.
+    pub fn play_method(&self) -> PlayMethod {
+        match self {
+            Self::Direct => PlayMethod::DirectPlay,
+            Self::Ffmpeg { .. } => PlayMethod::Transcode,
+        }
+    }
+
+    /// Whether the client decodes the source video itself.
+    pub fn video_copied(&self) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::Ffmpeg { video, .. } => video.copied,
+        }
+    }
+}
+
+/// One track (video or audio) of FFmpeg output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegTrack {
+    /// Codec the client receives: the source's when copied, the encoder
+    /// target otherwise. `None` when the source has no such track —
+    /// clients read a missing video codec as audio-only output.
+    pub codec: Option<String>,
+    /// Stream-copied from the source rather than re-encoded.
+    pub copied: bool,
+}
+
+impl FfmpegTrack {
+    /// What FFmpeg does with the stream: copy it, or encode to a codec.
+    pub fn new(
+        output: &crate::playback::codec::CodecTarget,
+        source_codec: Option<&str>,
+    ) -> Self {
+        match output {
+            crate::playback::codec::CodecTarget::Copy => Self {
+                codec: source_codec.map(str::to_string),
+                copied: true,
+            },
+            crate::playback::codec::CodecTarget::Transcode(codec) => Self {
+                codec: Some(codec.clone()),
+                copied: false,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct PlaybackSessionManager {
     sessions: Arc<DashMap<String, PlaybackSession>>,
+    // Requests can arrive before the client's playback-start report. Hold
+    // their leases and the play method they actually served briefly, then
+    // move them into the PlaybackSession on start.
+    pending_torrents:
+        Arc<DashMap<String, (DateTime<Utc>, Vec<Arc<crate::torrent::TorrentLease>>)>>,
+    pending_play_methods: Arc<DashMap<String, (DateTime<Utc>, ServedPlayback)>>,
+    // Makes that handoff atomic: a request cannot be stranded in pending
+    // while playback-start inserts its session. True once `stop_all` began:
+    // no transcode is attached after.
+    handoff: Arc<std::sync::Mutex<bool>>,
     base_dir: PathBuf,
 }
 
@@ -53,6 +171,9 @@ impl PlaybackSessionManager {
         let _ = std::fs::create_dir_all(&base_dir);
         Self {
             sessions: Arc::new(DashMap::new()),
+            pending_torrents: Arc::new(DashMap::new()),
+            pending_play_methods: Arc::new(DashMap::new()),
+            handoff: Arc::new(std::sync::Mutex::new(false)),
             base_dir,
         }
     }
@@ -77,6 +198,16 @@ impl PlaybackSessionManager {
                     .as_simple()
                     .to_string()
             });
+
+        // A method already recorded by a stream endpoint overrides this in
+        // `insert`; until then, don't trust a method the server can't use.
+        let client_play_method = constrain_client_play_method(
+            db,
+            &auth_session.user,
+            data.play_method
+                .clone(),
+        )
+        .await;
 
         // Enforce per-user concurrent-stream limit.
         let max_sessions = auth_session
@@ -129,11 +260,31 @@ impl PlaybackSessionManager {
             None
         };
 
-        let item_kind = db::Media::get_by_id(db, &item_id)
+        let item = db::Media::get_by_id(db, &item_id)
             .await
             .ok()
-            .flatten()
-            .map(|m| m.kind);
+            .flatten();
+        let item_kind = item
+            .as_ref()
+            .map(|m| {
+                m.kind
+                    .clone()
+            });
+
+        // Jellyfin sets LastPlayedDate on playback start (never on a bare
+        // stop) so DatePlayed-sorted lists — Continue Watching, the unified
+        // Next Up feed — can rank an in-progress item by recency even before
+        // it's ever been fully watched or reported any progress.
+        if let Some(ref media) = item {
+            if let Ok(mut state) =
+                db::UserMediaState::get_or_new(db, &auth_session.user, media).await
+            {
+                state.last_played_at = Some(Utc::now().naive_utc());
+                let _ = state
+                    .save(db)
+                    .await;
+            }
+        }
 
         let ps = PlaybackSession {
             play_session_id: play_session_id.clone(),
@@ -166,10 +317,10 @@ impl PlaybackSessionManager {
             volume_level: data.volume_level,
             audio_stream_index: data.audio_stream_index,
             subtitle_stream_index: data.subtitle_stream_index,
-            play_method: data
-                .play_method
+            play_method: client_play_method
                 .as_ref()
                 .map(|m| m.to_string()),
+            served: None,
             now_playing_queue: data
                 .now_playing_queue
                 .clone(),
@@ -181,13 +332,27 @@ impl PlaybackSessionManager {
             transcode: None,
             group_id,
             item_kind,
+            torrents: Vec::new(),
         };
 
-        self.insert(ps);
+        self.insert(ps)
+            .await;
+
+        let effective_play_method = self
+            .get(&play_session_id)
+            .and_then(|session| {
+                session
+                    .play_method
+                    .and_then(|method| {
+                        method
+                            .parse()
+                            .ok()
+                    })
+            });
 
         // For transcode sessions, master_hls_video fires the info log once it
         // has full codec/bitrate/reasons info. For direct play/stream, log here.
-        let is_transcode = matches!(data.play_method, Some(PlayMethod::Transcode));
+        let is_transcode = matches!(effective_play_method, Some(PlayMethod::Transcode));
         if !is_transcode {
             // Best-effort: fetch media title and source path for the log line.
             let media_title = db::Media::get_by_id(db, &item_id)
@@ -237,7 +402,7 @@ impl PlaybackSessionManager {
                 path = ?source_path,
                 user = %auth_session.user.username,
                 client = %auth_session.device.app_name,
-                play_method = ?data.play_method,
+                play_method = ?effective_play_method,
                 audio_stream = ?data.audio_stream_index,
                 subtitle_stream = ?data.subtitle_stream_index,
                 position_secs,
@@ -252,13 +417,15 @@ impl PlaybackSessionManager {
     ///
     /// Updates the in-memory session state, notifies the transcode buffer
     /// monitor, persists the playback position to the DB, and logs stream-
-    /// selection changes.
+    /// selection changes. `release` is the stream being played, which the
+    /// remembered track indexes are saved with.
     pub async fn progress(
         &self,
         db: &sqlx::SqlitePool,
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
+        release: Option<Uuid>,
     ) -> anyhow::Result<()> {
         let ps_snapshot = self.get(psid);
         let ps = match ps_snapshot.as_ref() {
@@ -276,8 +443,8 @@ impl PlaybackSessionManager {
                 .item_id
                 .is_nil()
         {
-            self.sessions
-                .remove(psid);
+            self.stop(psid)
+                .await;
             return Ok(());
         }
 
@@ -288,6 +455,22 @@ impl PlaybackSessionManager {
             data.item_id
         } else {
             ps.item_id
+        };
+        // A method recorded by a stream endpoint reflects what is actually
+        // served; clients (jellyfin-web) re-send theirs on every report.
+        let client_play_method = if ps
+            .served
+            .is_some()
+        {
+            None
+        } else {
+            constrain_client_play_method(
+                db,
+                user,
+                data.play_method
+                    .clone(),
+            )
+            .await
         };
 
         // Detect encode-parameter changes and log them once.
@@ -300,11 +483,8 @@ impl PlaybackSessionManager {
             .subtitle_stream_index
             .is_some()
             && data.subtitle_stream_index != ps.subtitle_stream_index;
-        let method_changed = data
-            .play_method
-            .is_some()
-            && data
-                .play_method
+        let method_changed = client_play_method.is_some()
+            && client_play_method
                 .as_ref()
                 .map(|m| m.to_string())
                 != ps.play_method;
@@ -324,7 +504,7 @@ impl PlaybackSessionManager {
                     format!("{:?}", ps.subtitle_stream_index)
                 },
                 play_method = if method_changed {
-                    format!("{:?} → {:?}", ps.play_method, data.play_method)
+                    format!("{:?} → {:?}", ps.play_method, client_play_method)
                 } else {
                     format!("{:?}", ps.play_method)
                 },
@@ -333,6 +513,14 @@ impl PlaybackSessionManager {
         }
 
         self.update(psid, |ps| {
+            // A stream switch's new PlaySessionId is reported with progress
+            // only: the stub becomes the reporting user's.
+            if ps
+                .user_id
+                .is_nil()
+            {
+                ps.user_id = user.id;
+            }
             if !data
                 .item_id
                 .is_nil()
@@ -358,8 +546,15 @@ impl PlaybackSessionManager {
             ps.subtitle_stream_index = data
                 .subtitle_stream_index
                 .or(ps.subtitle_stream_index);
-            if let Some(ref m) = data.play_method {
-                ps.play_method = Some(m.to_string());
+            // Re-check under the update: a stream endpoint may have recorded
+            // a method since the snapshot.
+            if let Some(ref method) = client_play_method {
+                if ps
+                    .served
+                    .is_none()
+                {
+                    ps.play_method = Some(method.to_string());
+                }
             }
             ps.last_activity = Utc::now();
         });
@@ -403,7 +598,6 @@ impl PlaybackSessionManager {
             } else {
                 None
             };
-
             db::UserMediaState::update_playback(
                 db,
                 user,
@@ -411,6 +605,7 @@ impl PlaybackSessionManager {
                 position_ticks,
                 audio_idx,
                 subtitle_idx,
+                release,
                 media.runtime,
             )
             .await?;
@@ -434,6 +629,7 @@ impl PlaybackSessionManager {
         let ps = self
             .stop(psid)
             .await;
+        drop(create);
 
         let item_id = Some(data.item_id)
             .filter(|id| !id.is_nil())
@@ -483,26 +679,76 @@ impl PlaybackSessionManager {
         Ok(())
     }
 
+    /// Persist the final position of a stop report (with the 90 % watched-mark
+    /// check) for `item_id`, if it names a known media row. A stop without an
+    /// authoritative position is a no-op so it cannot overwrite a saved
+    /// position with zero.
+    ///
+    /// Shared by session-backed stops and stop reports that arrive without any
+    /// play session: some clients never call
+    /// `/sessions/playing` or `/sessions/playing/progress` and their only
+    /// report is the stop, carrying the item id and position but no
+    /// `PlaySessionId`. Jellyfin persists that report regardless of session
+    /// state, so dropping it would lose Continue Watching for those clients.
+    ///
+    /// Returns whether this stop crossed the watched threshold.
+    pub async fn persist_stop(
+        db: &sqlx::SqlitePool,
+        user: &db::User,
+        item_id: Option<uuid::Uuid>,
+        final_ticks: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let Some(item_id) = item_id else {
+            return Ok(false);
+        };
+        let Some(final_ticks) = final_ticks else {
+            return Ok(false);
+        };
+        let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
+            return Ok(false);
+        };
+        db::UserMediaState::update_playback(
+            db,
+            user,
+            &media,
+            final_ticks,
+            None, // don't overwrite stream selections on stop
+            None,
+            None,
+            media.runtime, // Some(runtime) triggers watched-threshold check
+        )
+        .await
+    }
+
+    /// Read the last persisted playback position for an item. This is used
+    /// when a stop arrives after the in-memory session has been evicted and
+    /// the client omitted its final position.
+    pub async fn persisted_position_ticks(
+        db: &sqlx::SqlitePool,
+        user: &db::User,
+        item_id: uuid::Uuid,
+    ) -> Option<i64> {
+        let media = db::Media::get_by_id(db, &item_id)
+            .await
+            .ok()??;
+        let state = db::UserMediaState::get_or_new(db, user, &media)
+            .await
+            .ok()?;
+        Some(
+            state
+                .playback_position
+                .saturating_mul(10_000_000),
+        )
+    }
+
     /// Insert (or replace) a playback session, preserving any transcode that was
     /// pre-attached before `report_playback_start` fired.
     /// Removes stale sessions for the same device so `get_sessions` always
     /// finds the most recent playback.
-    pub fn insert(&self, mut session: PlaybackSession) {
-        if session
-            .transcode
-            .is_none()
-        {
-            if let Some(existing) = self
-                .sessions
-                .get(&session.play_session_id)
-            {
-                session.transcode = existing
-                    .value()
-                    .transcode
-                    .clone();
-            }
-        }
+    pub async fn insert(&self, mut session: PlaybackSession) {
         // Remove any previous session for this device (different play_session_id).
+        // Unreported transcode stubs are left alone: a start report without
+        // (or with another) PlaySessionId must not kill the stream it reports.
         if !session
             .device_id
             .is_empty()
@@ -514,6 +760,8 @@ impl PlaybackSessionManager {
                     e.value()
                         .device_id
                         == session.device_id
+                        && e.value()
+                            .is_reported()
                         && e.key() != &session.play_session_id
                 })
                 .map(|e| {
@@ -522,9 +770,66 @@ impl PlaybackSessionManager {
                 })
                 .collect();
             for id in stale {
-                self.sessions
-                    .remove(&id);
+                self.stop(&id)
+                    .await;
             }
+        }
+        let _handoff = self
+            .handoff
+            .lock()
+            .expect("handoff lock is not poisoned");
+        if let Some((_, (_, pending))) = self
+            .pending_torrents
+            .remove(&session.play_session_id)
+        {
+            retain_leases(&mut session.torrents, pending);
+        }
+        if let Some(existing) = self
+            .sessions
+            .get(&session.play_session_id)
+        {
+            // Keep a transcode master.m3u8 attached before this report.
+            if session
+                .transcode
+                .is_none()
+            {
+                session.transcode = existing
+                    .transcode
+                    .clone();
+            }
+            if session
+                .served
+                .is_none()
+            {
+                session.served = existing
+                    .served
+                    .clone();
+                if session
+                    .served
+                    .is_some()
+                {
+                    session.play_method = existing
+                        .play_method
+                        .clone();
+                }
+            }
+            retain_leases(
+                &mut session.torrents,
+                existing
+                    .torrents
+                    .clone(),
+            );
+        }
+        if let Some((_, (_, served))) = self
+            .pending_play_methods
+            .remove(&session.play_session_id)
+        {
+            session.play_method = Some(
+                served
+                    .play_method()
+                    .to_string(),
+            );
+            session.served = Some(served);
         }
         self.sessions
             .insert(
@@ -568,7 +873,7 @@ impl PlaybackSessionManager {
             .collect()
     }
 
-    /// Return the most recently active session for a device.
+    /// Return the most recently active reported session for a device.
     /// Used as a fallback when the client omits PlaySessionId (e.g. DirectPlay).
     pub fn get_by_device(&self, device_id: &str) -> Option<PlaybackSession> {
         self.sessions
@@ -577,6 +882,8 @@ impl PlaybackSessionManager {
                 e.value()
                     .device_id
                     == device_id
+                    && e.value()
+                        .is_reported()
             })
             .max_by_key(|e| {
                 e.value()
@@ -613,6 +920,42 @@ impl PlaybackSessionManager {
         }
     }
 
+    /// Record the playback method selected by a server stream endpoint.
+    /// Update a claimed client session immediately; if no session exists or
+    /// only an unclaimed HLS stub exists, keep the method pending for `start`.
+    pub fn record_server_play_method(&self, id: &str, served: ServedPlayback) {
+        let _handoff = self
+            .handoff
+            .lock()
+            .expect("handoff lock is not poisoned");
+        // HLS may attach an unclaimed transcode stub (nil user/item) before
+        // the playback-start report; keep the method pending for that too.
+        let claimed = self
+            .sessions
+            .get_mut(id)
+            .is_some_and(|mut session| {
+                session.play_method = Some(
+                    served
+                        .play_method()
+                        .to_string(),
+                );
+                session.served = Some(served.clone());
+                !(session
+                    .user_id
+                    .is_nil()
+                    && session
+                        .item_id
+                        .is_nil())
+            });
+        if claimed {
+            self.pending_play_methods
+                .remove(id);
+        } else {
+            self.pending_play_methods
+                .insert(id.to_string(), (Utc::now(), served));
+        }
+    }
+
     /// Update `last_activity` on the session.
     pub fn ping(&self, id: &str) {
         self.update(id, |s| s.last_activity = Utc::now());
@@ -623,78 +966,150 @@ impl PlaybackSessionManager {
     /// transcode isn't lost. `insert` will later overwrite the stub fields while
     /// preserving the transcode.
     ///
-    /// When creating a stub, we inherit the `device_id` from the most recently
-    /// active session that currently has no transcode. This covers quality-switch
-    /// flows where the client sends a new play_session_id without first calling
-    /// POST /Sessions/Playing — without this, `get_sessions` can't find the new
-    /// transcode by device_id until the client reports playback again.
-    pub fn attach_transcode(
+    /// The stub records the requesting device. The device's other transcodes
+    /// of the same user and item are stopped: a client retrying under a new
+    /// PlaySessionId may never stop the old one. Returns false, attaching
+    /// nothing, once shutdown has begun (`stop_all`).
+    pub async fn attach_transcode(
         &self,
         id: &str,
+        device_id: &str,
         ts: Arc<tokio::sync::RwLock<TranscodeSession>>,
-    ) {
-        if let Some(mut entry) = self
-            .sessions
-            .get_mut(id)
-        {
-            entry
-                .value_mut()
-                .transcode = Some(ts);
-        } else {
-            // Inherit device_id from the freshest transcodeless session so that
-            // get_sessions can find this stub by device_id immediately.
-            let inherited_device_id = self
+    ) -> bool {
+        let (user_id, item_id) = {
+            let t = ts
+                .read()
+                .await;
+            (t.user_id, t.item_id)
+        };
+        // The std guard must not live across an await: handlers need Send.
+        let others: Vec<_> = {
+            let closed = self
+                .handoff
+                .lock()
+                .expect("handoff lock is not poisoned");
+            if *closed {
+                return false;
+            }
+            let others = self
                 .sessions
                 .iter()
-                .filter(|e| {
-                    e.value()
-                        .transcode
-                        .is_none()
-                        && !e
-                            .value()
-                            .device_id
-                            .is_empty()
+                .filter(|e| e.key() != id && e.device_id == device_id)
+                .filter_map(|e| {
+                    Some((
+                        e.key()
+                            .clone(),
+                        e.transcode
+                            .clone()?,
+                    ))
                 })
-                .max_by_key(|e| {
-                    e.value()
-                        .last_activity
-                })
-                .map(|e| {
-                    e.value()
-                        .device_id
-                        .clone()
-                })
-                .unwrap_or_default();
+                .collect();
+            if let Some(mut entry) = self
+                .sessions
+                .get_mut(id)
+            {
+                entry
+                    .value_mut()
+                    .transcode = Some(ts);
+            } else {
+                self.sessions
+                    .insert(
+                        id.to_string(),
+                        PlaybackSession {
+                            play_session_id: id.to_string(),
+                            transcode: Some(ts),
+                            user_id: Uuid::nil(),
+                            item_id: Uuid::nil(),
+                            media_source_id: None,
+                            device_id: device_id.to_string(),
+                            client_name: String::new(),
+                            position_ticks: 0,
+                            can_seek: true,
+                            is_paused: false,
+                            last_paused_at: None,
+                            is_muted: false,
+                            volume_level: None,
+                            audio_stream_index: None,
+                            subtitle_stream_index: None,
+                            play_method: None,
+                            served: None,
+                            now_playing_queue: None,
+                            playlist_item_id: None,
+                            started_at: Utc::now(),
+                            last_activity: Utc::now(),
+                            group_id: None,
+                            item_kind: None,
+                            torrents: Vec::new(),
+                        },
+                    );
+            }
+            others
+        };
+        self.stop_transcodes_of(others, user_id, item_id)
+            .await;
+        true
+    }
 
-            self.sessions
-                .insert(
-                    id.to_string(),
-                    PlaybackSession {
-                        play_session_id: id.to_string(),
-                        transcode: Some(ts),
-                        user_id: Uuid::nil(),
-                        item_id: Uuid::nil(),
-                        media_source_id: None,
-                        device_id: inherited_device_id,
-                        client_name: String::new(),
-                        position_ticks: 0,
-                        can_seek: true,
-                        is_paused: false,
-                        last_paused_at: None,
-                        is_muted: false,
-                        volume_level: None,
-                        audio_stream_index: None,
-                        subtitle_stream_index: None,
-                        play_method: None,
-                        now_playing_queue: None,
-                        playlist_item_id: None,
-                        started_at: Utc::now(),
-                        last_activity: Utc::now(),
-                        group_id: None,
-                        item_kind: None,
-                    },
+    /// A stop report without PlaySessionId names no transcode stub, so it ends
+    /// the device's unreported transcodes of the user's item, as a retry does.
+    pub async fn stop_unreported(&self, device_id: &str, user_id: Uuid, item_id: Uuid) {
+        let stubs = self
+            .sessions
+            .iter()
+            .filter(|e| e.device_id == device_id && !e.is_reported())
+            .filter_map(|e| {
+                Some((
+                    e.key()
+                        .clone(),
+                    e.transcode
+                        .clone()?,
+                ))
+            })
+            .collect();
+        self.stop_transcodes_of(stubs, user_id, item_id)
+            .await;
+    }
+
+    /// Stops those `transcodes` (by play session) that are `user_id`'s of
+    /// `item_id`.
+    async fn stop_transcodes_of(
+        &self,
+        transcodes: Vec<(String, Arc<tokio::sync::RwLock<TranscodeSession>>)>,
+        user_id: Uuid,
+        item_id: Uuid,
+    ) {
+        // Spawned and awaited: a client abandoning this request (a retry
+        // storm cancels its masters) must not cut a stop short after the
+        // transcode left its slot.
+        let sessions = self.clone();
+        let _ = tokio::spawn(async move {
+            for (other_id, other) in transcodes {
+                let same = {
+                    let t = other
+                        .read()
+                        .await;
+                    t.user_id == user_id && t.item_id == item_id
+                };
+                if !same {
+                    continue;
+                }
+                info!(
+                    play_session_id = %other_id,
+                    "Stopping the device's other transcode of the item"
                 );
-        }
+                if let Some(mut s) = sessions
+                    .sessions
+                    .get_mut(&other_id)
+                    && s.transcode
+                        .as_ref()
+                        .is_some_and(|t| Arc::ptr_eq(t, &other))
+                {
+                    s.transcode = None;
+                }
+                kill_transcode(other).await;
+            }
+        })
+        .await;
     }
 
     /// Stop and remove the transcode from a session (e.g. on seek or client stop),
@@ -781,9 +1196,19 @@ impl PlaybackSessionManager {
     /// Stop the transcode (if any) and remove the playback session entirely.
     /// Returns the removed session so callers can read final position/item data.
     pub async fn stop(&self, id: &str) -> Option<PlaybackSession> {
+        // Also release references captured before a playback-start report.
+        let _handoff = self
+            .handoff
+            .lock()
+            .expect("handoff lock is not poisoned");
+        self.pending_torrents
+            .remove(id);
+        self.pending_play_methods
+            .remove(id);
         let (_, session) = self
             .sessions
             .remove(id)?;
+        drop(_handoff);
         if let Some(ts) = session
             .transcode
             .clone()
@@ -799,10 +1224,16 @@ impl PlaybackSessionManager {
             .base_dir
             .join(play_session_id);
 
-        if let Ok(entries) = std::fs::read_dir(&session_dir) {
+        if let Ok(mut entries) = tokio::fs::read_dir(&session_dir).await {
             let mut latest_dir: Option<(PathBuf, std::time::SystemTime)> = None;
-            for entry in entries.flatten() {
-                if let Ok(metadata) = entry.metadata() {
+            while let Ok(Some(entry)) = entries
+                .next_entry()
+                .await
+            {
+                if let Ok(metadata) = entry
+                    .metadata()
+                    .await
+                {
                     if metadata.is_dir() {
                         let modified = metadata
                             .modified()
@@ -836,6 +1267,38 @@ impl PlaybackSessionManager {
                     .clone()
             })
             .collect()
+    }
+
+    /// Server shutdown: refuse new transcodes, then stop every session,
+    /// giving up after 10 s.
+    pub async fn stop_all(&self) {
+        let ids = {
+            let mut closed = self
+                .handoff
+                .lock()
+                .expect("handoff lock is not poisoned");
+            *closed = true;
+            self.active_session_ids()
+        };
+        let stop = futures::future::join_all(
+            ids.iter()
+                .map(|id| self.stop(id)),
+        );
+        if tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .is_err()
+        {
+            warn!("timed out stopping playback sessions");
+        }
+    }
+
+    /// Undo `stop_all`'s refusal of new transcodes, for a process that keeps
+    /// serving after all (a restart that failed to spawn its successor).
+    pub fn reopen(&self) {
+        *self
+            .handoff
+            .lock()
+            .expect("handoff lock is not poisoned") = false;
     }
 
     /// Spawn a background task that reaps sessions idle longer than `max_age`.
@@ -1007,5 +1470,205 @@ async fn kill_transcode(ts: Arc<tokio::sync::RwLock<TranscodeSession>>) {
         let _ = kill_tx.send(());
         notification.await;
     }
-    let _ = std::fs::remove_dir_all(&output_dir);
+    let _ = tokio::fs::remove_dir_all(&output_dir).await;
+}
+
+/// Clamp a client-reported play method to what this user's permissions allow,
+/// so a session never records processing the server would refuse to do.
+async fn constrain_client_play_method(
+    db: &sqlx::SqlitePool,
+    user: &db::User,
+    method: Option<PlayMethod>,
+) -> Option<PlayMethod> {
+    let method = method?;
+    let encoding = db::Settings::get_encoding_config(db)
+        .await
+        .unwrap_or_default();
+    Some(
+        PlaybackPermissions::for_user(&encoding, Some(user))
+            .constrain_reported_method(method),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffmpeg_track_names_the_codec_the_client_receives() {
+        assert_eq!(
+            FfmpegTrack::new(&"copy".into(), Some("hevc")),
+            FfmpegTrack {
+                codec: Some("hevc".to_string()),
+                copied: true,
+            }
+        );
+        assert_eq!(
+            FfmpegTrack::new(&"h264".into(), Some("hevc")),
+            FfmpegTrack {
+                codec: Some("h264".to_string()),
+                copied: false,
+            }
+        );
+        // No source video: nothing to name, so clients see audio-only output.
+        assert_eq!(
+            FfmpegTrack::new(&"copy".into(), None),
+            FfmpegTrack {
+                codec: None,
+                copied: true,
+            }
+        );
+        // A remux is still FFmpeg output, but its video is the source's.
+        let remux = ServedPlayback::Ffmpeg {
+            video: FfmpegTrack::new(&"copy".into(), Some("hevc")),
+            audio: FfmpegTrack::new(&"copy".into(), Some("eac3")),
+        };
+        assert_eq!(remux.play_method(), PlayMethod::Transcode);
+        assert!(remux.video_copied());
+    }
+
+    fn transcoded() -> ServedPlayback {
+        ServedPlayback::Ffmpeg {
+            video: FfmpegTrack::new(&"h264".into(), Some("hevc")),
+            audio: FfmpegTrack::new(&"aac".into(), Some("dts")),
+        }
+    }
+
+    fn playback_session(id: &str, method: PlayMethod) -> PlaybackSession {
+        PlaybackSession {
+            play_session_id: id.to_string(),
+            user_id: Uuid::nil(),
+            item_id: Uuid::new_v4(),
+            media_source_id: None,
+            device_id: String::new(),
+            client_name: String::new(),
+            position_ticks: 0,
+            can_seek: true,
+            is_paused: false,
+            last_paused_at: None,
+            is_muted: false,
+            volume_level: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            play_method: Some(method.to_string()),
+            served: None,
+            now_playing_queue: None,
+            playlist_item_id: None,
+            started_at: Utc::now(),
+            last_activity: Utc::now(),
+            transcode: None,
+            group_id: None,
+            item_kind: None,
+            torrents: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn play_method_handoff_works_when_server_records_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let id = "server-first";
+
+        sessions.record_server_play_method(id, transcoded());
+        sessions
+            .insert(playback_session(id, PlayMethod::DirectPlay))
+            .await;
+
+        assert_eq!(
+            sessions
+                .get(id)
+                .and_then(|session| session.play_method),
+            Some(PlayMethod::Transcode.to_string())
+        );
+        assert!(
+            sessions
+                .get(id)
+                .is_some_and(|session| session.served == Some(transcoded()))
+        );
+        assert!(
+            !sessions
+                .pending_play_methods
+                .contains_key(id)
+        );
+
+        sessions
+            .insert(playback_session(id, PlayMethod::DirectPlay))
+            .await;
+        assert_eq!(
+            sessions
+                .get(id)
+                .and_then(|session| session.play_method),
+            Some(PlayMethod::Transcode.to_string())
+        );
+        assert!(
+            sessions
+                .get(id)
+                .is_some_and(|session| session.served == Some(transcoded()))
+        );
+    }
+
+    #[tokio::test]
+    async fn play_method_handoff_works_when_client_records_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let id = "client-first";
+
+        sessions
+            .insert(playback_session(id, PlayMethod::DirectPlay))
+            .await;
+        sessions.record_server_play_method(id, ServedPlayback::Direct);
+        sessions.record_server_play_method(id, transcoded());
+
+        assert_eq!(
+            sessions
+                .get(id)
+                .and_then(|session| session.play_method),
+            Some(PlayMethod::Transcode.to_string())
+        );
+        assert!(
+            sessions
+                .get(id)
+                .is_some_and(|session| session.served == Some(transcoded()))
+        );
+        assert!(
+            !sessions
+                .pending_play_methods
+                .contains_key(id)
+        );
+    }
+
+    #[tokio::test]
+    async fn play_method_handoff_survives_an_unclaimed_transcode_stub() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = PlaybackSessionManager::new(temp.path());
+        let id = "transcode-stub-first";
+        let mut stub = playback_session(id, PlayMethod::DirectPlay);
+        stub.user_id = Uuid::nil();
+        stub.item_id = Uuid::nil();
+
+        sessions
+            .insert(stub)
+            .await;
+        sessions.record_server_play_method(id, transcoded());
+        assert!(
+            sessions
+                .pending_play_methods
+                .contains_key(id)
+        );
+
+        sessions
+            .insert(playback_session(id, PlayMethod::DirectPlay))
+            .await;
+        assert_eq!(
+            sessions
+                .get(id)
+                .and_then(|session| session.play_method),
+            Some(PlayMethod::Transcode.to_string())
+        );
+        assert!(
+            !sessions
+                .pending_play_methods
+                .contains_key(id)
+        );
+    }
 }

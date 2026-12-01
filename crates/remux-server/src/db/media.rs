@@ -28,35 +28,15 @@ struct SimilaritySortProfile {
 static DB_WRITE_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
 use crate::{
-    OptionExt, ResultExt, api,
+    api,
     api::MediaSourceInfo,
-    common::{IntoVec, get_uuid, server_id},
+    common::{get_uuid, server_id},
     sdks,
-    services::stremio as stremio_service,
-    stream::{StreamDescriptor, StreamInfo},
 };
 use anyhow::{Context, Result, anyhow};
-use async_trait::async_trait;
-use axum::{
-    Json, Router, ServiceExt,
-    body::Body,
-    extract::{FromRequestParts, Request},
-    http::{StatusCode, request::Parts},
-    middleware,
-    middleware::Next,
-    response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
-use axum_anyhow::{ApiError, ApiResult, on_error, set_expose_errors};
-use chrono::{DateTime, Duration, NaiveDateTime, Utc, prelude::*};
-use config::{self, Config};
-use futures::future::BoxFuture;
-use futures_util::StreamExt;
-use http::Uri;
+use chrono::{Duration, NaiveDateTime, Utc, prelude::*};
 use regex::Regex;
-use reqwest::{self, header::LOCATION};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_with::skip_serializing_none;
 use sqlx::{Row, SqlitePool};
 use std::{
@@ -68,17 +48,8 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use thiserror::Error;
-use timed;
-use tower::{Layer, util::MapRequestLayer};
-use tower_http::{
-    cors::{Any, CorsLayer},
-    services::ServeDir,
-};
-use tracing::{self, debug, error, info, instrument, trace, warn};
-use tracing_log::LogTracer;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt, prelude::*};
-use url::Url;
-use uuid::{Uuid, uuid};
+use tracing::{self, debug, error, warn};
+use uuid::Uuid;
 
 #[derive(
     strum_macros::EnumString,
@@ -100,6 +71,12 @@ pub enum ProgramKind {
     Kids,
     Sports,
 }
+
+/// Titles released within this many days (or not released yet) are synced
+/// from RemuxDB every day. Two years.
+pub const POPULARITY_RECENT_RELEASE_DAYS: i64 = 2 * 365;
+/// Every other title is re-synced once its metrics are this many days old.
+pub const POPULARITY_MAX_AGE_DAYS: i64 = 7;
 
 #[derive(
     Default,
@@ -144,6 +121,116 @@ pub enum AlbumKind {
     Album,
     Single,
     Ep,
+}
+
+/// Where a trailer plays from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailerSource {
+    /// A YouTube video id. Offered to clients as a remote trailer, which they
+    /// hand to YouTube.
+    Youtube(String),
+    /// A direct video URL. Clients can't play it as a remote trailer, so it
+    /// becomes a [`MediaKind::Trailer`] child they play through us.
+    Url(String),
+}
+
+/// A trailer of a movie, series or episode, as its addons list it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trailer {
+    pub source: TrailerSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Trailer {
+    pub fn youtube_url(&self) -> Option<String> {
+        match &self.source {
+            TrailerSource::Youtube(id) => {
+                Some(format!("https://www.youtube.com/watch?v={id}"))
+            }
+            TrailerSource::Url(_) => None,
+        }
+    }
+
+    pub fn direct_url(&self) -> Option<&str> {
+        match &self.source {
+            TrailerSource::Url(url) => Some(url),
+            TrailerSource::Youtube(_) => None,
+        }
+    }
+
+    /// The row a direct trailer plays from, a child of `owner`. Its id is
+    /// derived from the owner and the URL, so syncing it again updates it in
+    /// place.
+    pub fn row(&self, owner: &Media) -> Option<Media> {
+        let url = self.direct_url()?;
+        Some(Media {
+            id: Uuid::new_v5(
+                &TRAILER_NAMESPACE,
+                format!("{}:{url}", owner.id).as_bytes(),
+            ),
+            kind: MediaKind::Trailer,
+            parent_id: Some(owner.id),
+            title: self
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{} Trailer", owner.title)),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Http {
+                    url: url.to_owned(),
+                    request_headers: Default::default(),
+                    response_headers: Default::default(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+impl From<remux_sdks::stremio::MetaTrailer> for Trailer {
+    fn from(trailer: remux_sdks::stremio::MetaTrailer) -> Self {
+        use remux_sdks::stremio::TrailerSource as Sdk;
+        Self {
+            source: match trailer.source {
+                Sdk::YouTube(id) => TrailerSource::Youtube(id),
+                Sdk::Url(url) => TrailerSource::Url(url),
+            },
+            name: trailer.name,
+        }
+    }
+}
+
+/// A media column a forced metadata refresh clears when no addon returns it
+/// any more. Displays as its column name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::Display)]
+#[strum(serialize_all = "snake_case")]
+pub enum ClearedField {
+    Description,
+    Runtime,
+    ReleasedAt,
+    DigitalReleasedAt,
+    Country,
+    OriginalLanguage,
+    Status,
+    EndDate,
+}
+
+const TRAILER_NAMESPACE: Uuid =
+    Uuid::from_u128(0x5b0e_7a1d_93c4_4f2e_8d61_2c7f_a4e9_0b38);
+
+/// Joins two trailer lists, keeping the first of any that play the same
+/// video.
+pub fn merge_trailers(target: &mut Vec<Trailer>, source: &[Trailer]) {
+    for trailer in source {
+        if !target
+            .iter()
+            .any(|t| t.source == trailer.source)
+        {
+            target.push(trailer.clone());
+        }
+    }
 }
 
 #[derive(
@@ -206,6 +293,9 @@ pub enum MediaKind {
     StreamGroup,
     Subtitle,
     Intro,
+    /// A trailer that plays from a direct URL, a child of the movie, series or
+    /// episode it belongs to. Not a version of its parent (that is `Stream`).
+    Trailer,
 }
 
 impl MediaKind {
@@ -247,8 +337,12 @@ impl TryFrom<sdks::stremio::MediaType> for MediaKind {
             sdks::stremio::MediaType::Album => Ok(MediaKind::Album),
             sdks::stremio::MediaType::Artist => Ok(MediaKind::Artist),
             sdks::stremio::MediaType::Track => Ok(MediaKind::Track),
-            sdks::stremio::MediaType::Events => Ok(MediaKind::TvProgram),
-            sdks::stremio::MediaType::Other(s) => match s.as_str() {
+            sdks::stremio::MediaType::Events => Ok(MediaKind::TvChannel),
+            sdks::stremio::MediaType::Other(s) => match s
+                .to_lowercase()
+                .as_str()
+            {
+                t if is_live_tv_type_alias(t) => Ok(MediaKind::TvChannel),
                 "episode" => Ok(MediaKind::Episode),
                 "season" => Ok(MediaKind::Season),
                 "person" => Ok(MediaKind::Person),
@@ -256,6 +350,30 @@ impl TryFrom<sdks::stremio::MediaType> for MediaKind {
             },
         }
     }
+}
+
+/// Non-standard Stremio types that addons use for live TV content.
+pub(crate) fn is_live_tv_type_alias(t: &str) -> bool {
+    matches!(
+        t.to_lowercase()
+            .as_str(),
+        "sport" | "sports" | "event" | "live" | "livetv" | "live_tv"
+    )
+}
+
+/// Categorises a live TV listing from its raw Stremio type, then its genres.
+fn stremio_program_kind(meta: &sdks::stremio::Meta) -> Option<ProgramKind> {
+    crate::iptv::parse_program_kind(
+        &meta
+            .media_type
+            .to_string(),
+    )
+    .or_else(|| {
+        meta.genres
+            .iter()
+            .flatten()
+            .find_map(|genre| crate::iptv::parse_program_kind(genre))
+    })
 }
 
 /// Extracts the addon's raw Stremio type string when it's a non-standard type
@@ -312,6 +430,7 @@ impl Into<sdks::remux::MediaKind> for MediaKind {
             MediaKind::StreamGroup => sdks::remux::MediaKind::Stream,
             MediaKind::Subtitle => sdks::remux::MediaKind::Stream,
             MediaKind::Intro => sdks::remux::MediaKind::Stream,
+            MediaKind::Trailer => sdks::remux::MediaKind::Stream,
         }
     }
 }
@@ -420,10 +539,28 @@ pub enum CollectionMediaKind {
     #[default]
     Movie,
     Series,
+    Episode,
     Mixed,
     Music,
     Collection,
     Playlist,
+}
+
+impl CollectionMediaKind {
+    /// The kinds of item a smart collection of this kind lists.
+    pub fn media_kinds(&self) -> Vec<MediaKind> {
+        match self {
+            Self::Movie => vec![MediaKind::Movie],
+            Self::Series => vec![MediaKind::Series],
+            Self::Episode => vec![MediaKind::Episode],
+            Self::Mixed => vec![MediaKind::Movie, MediaKind::Series],
+            Self::Music => {
+                vec![MediaKind::Track, MediaKind::Album, MediaKind::Artist]
+            }
+            Self::Playlist => vec![MediaKind::Playlist],
+            Self::Collection => vec![MediaKind::Collection],
+        }
+    }
 }
 
 impl From<&str> for CollectionMediaKind {
@@ -500,6 +637,18 @@ impl MediaRelation {
             .begin()
             .await?;
 
+        Self::upsert_in(&mut tx, items).await?;
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
+    /// Upsert `items` on an existing connection/transaction; the caller
+    /// holds the write permit.
+    async fn upsert_in(
+        conn: &mut sqlx::SqliteConnection,
+        items: &[Self],
+    ) -> Result<()> {
         for chunk in items.chunks(CHUNK_SIZE) {
             let mut qb = sqlx::QueryBuilder::new(
                 "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, weight, role, character) ",
@@ -517,12 +666,9 @@ impl MediaRelation {
             qb.push(" ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight, character = excluded.character");
 
             qb.build()
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-
-        tx.commit()
-            .await?;
         Ok(())
     }
 
@@ -692,28 +838,77 @@ impl MediaRelation {
         Ok(())
     }
 
+    /// Replace every relation from `left_id` to media of `right_kinds` with
+    /// `items`, in ONE transaction: a reader never sees the item without
+    /// them, and a caller dropped mid-way (client disconnect) rolls back to
+    /// the old set instead of leaving none.
+    pub async fn replace_by_right_kinds(
+        db: &SqlitePool,
+        left_id: Uuid,
+        right_kinds: &[MediaKind],
+        items: &[Self],
+    ) -> Result<()> {
+        let _permit = DB_WRITE_SEMAPHORE
+            .acquire()
+            .await
+            .unwrap();
+        let mut tx = db
+            .begin()
+            .await?;
+        Self::delete_by_right_kinds_in(&mut tx, left_id, right_kinds).await?;
+        Self::upsert_in(&mut tx, items).await?;
+        tx.commit()
+            .await?;
+        Ok(())
+    }
+
     pub async fn delete_by_right_kinds(
         db: &SqlitePool,
+        left_id: Uuid,
+        right_kinds: &[MediaKind],
+    ) -> Result<()> {
+        let mut conn = db
+            .acquire()
+            .await?;
+        Self::delete_by_right_kinds_in(&mut conn, left_id, right_kinds).await
+    }
+
+    async fn delete_by_right_kinds_in(
+        conn: &mut sqlx::SqliteConnection,
         left_id: Uuid,
         right_kinds: &[MediaKind],
     ) -> Result<()> {
         if right_kinds.is_empty() {
             return Ok(());
         }
-        let mut qb = sqlx::QueryBuilder::new(
-            "DELETE FROM media_relations WHERE left_media_id = ",
-        );
+        let mut qb = sqlx::QueryBuilder::new("");
+        Self::push_delete_by_right_kinds(&mut qb, left_id, right_kinds);
+        qb.build()
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    fn push_delete_by_right_kinds(
+        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+        left_id: Uuid,
+        right_kinds: &[MediaKind],
+    ) {
+        qb.push("DELETE FROM media_relations WHERE left_media_id = ");
         qb.push_bind(left_id);
-        qb.push(" AND right_media_id IN (SELECT id FROM media WHERE kind IN (");
+        // Correlated on purpose: checks each of this item's relations by
+        // primary key. `right_media_id IN (SELECT id FROM media WHERE kind
+        // IN (...))` lists every person in the library first, which takes
+        // seconds while holding DB_WRITE_SEMAPHORE.
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM media m \
+              WHERE m.id = media_relations.right_media_id AND m.kind IN (",
+        );
         let mut sep = qb.separated(", ");
         for k in right_kinds {
             sep.push_bind(k.to_string());
         }
         qb.push("))");
-        qb.build()
-            .execute(db)
-            .await?;
-        Ok(())
     }
 
     pub async fn move_playlist_item(
@@ -867,14 +1062,87 @@ pub struct Rating {
     pub vote_count: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemuxDbRatingSource {
+    pub source: String,
+    pub value: f64,
+    pub votes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemuxDbRatings {
+    pub score: Option<f64>,
+    pub score_average: Option<f64>,
+    pub tomatoes: Option<f64>,
+    #[serde(default)]
+    pub sources: Vec<RemuxDbRatingSource>,
+    pub updated_at: Option<String>,
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExternalRatings {
     pub tmdb: Option<Rating>,
+    pub remuxdb: Option<RemuxDbRatings>,
 }
 
 impl ExternalRatings {
+    pub fn merge(&mut self, source: &Self, replace: bool) {
+        if replace
+            || self
+                .tmdb
+                .is_none()
+        {
+            self.tmdb = source
+                .tmdb
+                .clone()
+                .or(self
+                    .tmdb
+                    .clone());
+        }
+        if replace
+            || self
+                .remuxdb
+                .is_none()
+        {
+            self.remuxdb = source
+                .remuxdb
+                .clone()
+                .or(self
+                    .remuxdb
+                    .clone());
+        }
+    }
+
+    /// The provider's own average, unweighted: what an item with few votes,
+    /// like an episode, should show instead of a score pulled towards the
+    /// prior. `None` when the provider has no votes, since it reports 0 for
+    /// an unrated item.
+    pub fn provider_rating(&self) -> Option<f64> {
+        self.tmdb
+            .as_ref()
+            .filter(|r| r.vote_count != Some(0))
+            .map(|r| r.score)
+    }
+
+    /// RemuxDB's average over IMDb, TMDB, Trakt, MAL, ..., set by the daily
+    /// popularity sync.
+    pub fn remuxdb_average(&self) -> Option<f64> {
+        self.remuxdb
+            .as_ref()
+            .and_then(|r| r.score_average)
+            .filter(|s| s.is_finite())
+    }
+
+    /// The audience rating to show: the RemuxDB average when there is one,
+    /// since it covers every source, otherwise TMDB's score weighted towards
+    /// a prior so a handful of votes can't make a 10.
     pub fn audience_rating(&self) -> Option<f64> {
+        self.remuxdb_average()
+            .or_else(|| self.tmdb_audience_rating())
+    }
+
+    fn tmdb_audience_rating(&self) -> Option<f64> {
         const PRIOR: f64 = 6.5;
         const M: f64 = 500.0;
 
@@ -924,6 +1192,76 @@ pub struct ExternalIds {
     pub album_title: Option<String>,
     /// Flat artist name for tracks that have no grandparent row (e.g. playlist imports).
     pub artist_name: Option<String>,
+}
+
+/// The stored episodes a refresh renumbered, each with the written episode it
+/// became (see `Media::remove_renumbered_episodes`). Matched by TMDB, TVDB or
+/// IMDb id; an id that two written episodes share, or a stored episode that
+/// matches more than one written episode, is ambiguous and left alone.
+fn renumbered_episodes<'a>(
+    stored: &[(Uuid, ExternalIds)],
+    written: &'a [Media],
+) -> Vec<(Uuid, &'a Media)> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key<'k> {
+        Tmdb(i64),
+        Tvdb(i64),
+        Imdb(&'k str),
+    }
+    fn keys(ext: &ExternalIds) -> impl Iterator<Item = Key<'_>> {
+        [
+            ext.tmdb
+                .map(Key::Tmdb),
+            ext.tvdb
+                .map(Key::Tvdb),
+            ext.imdb
+                .as_deref()
+                .map(|imdb| Key::Imdb(imdb)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    let mut by_key: HashMap<Key, Option<&Media>> = HashMap::new();
+    for episode in written {
+        for key in keys(&episode.external_ids) {
+            by_key
+                .entry(key)
+                .and_modify(|e| *e = None)
+                .or_insert(Some(episode));
+        }
+    }
+    let written_ids: HashSet<Uuid> = written
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    stored
+        .iter()
+        .filter(|(id, _)| !written_ids.contains(id))
+        .filter_map(|(id, ext)| {
+            let mut matches = keys(ext)
+                .filter_map(|key| {
+                    by_key
+                        .get(&key)
+                        .copied()
+                        .flatten()
+                })
+                .map(|e| e.id)
+                .collect::<HashSet<_>>()
+                .into_iter();
+            let new_id = matches.next()?;
+            if matches
+                .next()
+                .is_some()
+            {
+                return None;
+            }
+            written
+                .iter()
+                .find(|e| e.id == new_id)
+                .map(|e| (*id, e))
+        })
+        .collect()
 }
 
 impl ExternalIds {
@@ -1069,8 +1407,16 @@ impl ExternalIds {
         episode: Option<i64>,
         grandparent_ext: Option<&ExternalIds>,
     ) -> Vec<String> {
+        if matches!(kind, MediaKind::TvProgram)
+            && let Some(channel_id) = &self.stremio_live_channel_id
+        {
+            return vec![channel_id.clone()];
+        }
         match kind {
-            MediaKind::Movie | MediaKind::Series | MediaKind::TvProgram => {
+            MediaKind::Movie
+            | MediaKind::Series
+            | MediaKind::TvChannel
+            | MediaKind::TvProgram => {
                 let mut ids = Vec::new();
                 if let Some(ref imdb) = self.imdb {
                     ids.push(imdb.to_string());
@@ -1257,7 +1603,16 @@ pub struct MediaFilter {
     pub total_count: bool,
     pub include_user_state: bool,
     pub include_child_count: bool,
+    /// `Fields=RecursiveItemCount`: report a series' or season's episode
+    /// count as `RecursiveItemCount`.
+    pub include_recursive_item_count: bool,
     pub include_relations: bool,
+    /// `Some(false)` skips person relations for Jellyfin list queries without
+    /// `Fields=People`; `None` preserves the historical internal-query behavior.
+    pub include_people: Option<bool>,
+    /// `None` preserves the internal query's historical behavior; Jellyfin
+    /// list queries set this from `Fields=Tags` to avoid unnecessary tag reads.
+    pub include_tags: Option<bool>,
     /// User ID to use when loading user state (separate from user_state filter)
     pub user_id: Option<Uuid>,
     pub user_state: Option<super::UserMediaStateFilter>,
@@ -1272,6 +1627,7 @@ pub struct MediaFilter {
     pub name_less_than: Option<String>,
     pub title_contains: Option<String>,
     pub index_number: Option<i64>,
+    pub parent_index_number: Option<i64>,
     pub has_trailer: Option<bool>,
     /// GetItemsQuery.tags — item must have ANY of these tags
     pub tags: Option<Vec<String>>,
@@ -1420,6 +1776,33 @@ pub struct StreamGroupData {
     pub created_at: String,
 }
 
+/// When each addon last fetched streams for an item: item id → addon id →
+/// fetch time. Only the last minute decides whether to fetch again
+/// (`STREAMS_TTL_SECS`), and a restart just fetches once more, so it lives in
+/// memory. Entries outlast that minute so an addon whose latest fetch
+/// returned nothing keeps its older rows hidden; rows older than a day are
+/// deleted anyway.
+static STREAM_FETCHES: LazyLock<
+    moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+        .build()
+});
+
+/// Similar's genre weights: (item kind, genre id) → (items of that kind with
+/// the genre, items of that kind). Counting them took a scan of the genre's
+/// relations on every request; they change only when the library does, and a
+/// few minutes of lag only shifts the ranking slightly.
+static SIMILAR_GENRE_COUNTS: LazyLock<moka::sync::Cache<(String, Uuid), (i64, i64)>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(std::time::Duration::from_secs(5 * 60))
+            .build()
+    });
+
 #[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Media {
     // shared
@@ -1437,13 +1820,13 @@ pub struct Media {
     pub streams_refreshed_at: Option<NaiveDateTime>,
 
     // meta
-    pub description: Option<String>,
+    pub description: Option<NonEmptyString>,
     pub released_at: Option<NaiveDateTime>,
     #[sqlx(default)]
     pub end_date: Option<NaiveDateTime>,
     pub digital_released_at: Option<NaiveDateTime>,
     #[sqlx(json(nullable))]
-    pub trailers: Option<Vec<String>>,
+    pub trailers: Option<Vec<Trailer>>,
     // in seconds
     pub runtime: Option<i64>,
     pub rating_critic: Option<f64>,
@@ -1474,10 +1857,6 @@ pub struct Media {
     //pub description: Option<String>,
     #[sqlx(skip)]
     pub tags: Vec<String>,
-    /// Set by TMDB meta fetch; written to `popularity_raw` by `save_pending_popularity`.
-    #[sqlx(skip)]
-    #[serde(skip)]
-    pub pending_popularity: Option<(String, crate::addons::MetricValue)>,
     #[sqlx(skip)]
     pub child_count: Option<i64>,
     #[sqlx(skip)]
@@ -1492,8 +1871,18 @@ pub struct Media {
     pub series_count: Option<i64>,
     #[sqlx(skip)]
     pub unplayed_item_count: Option<i64>,
+    /// Share of a series' or season's episodes the user has played, 0-100.
+    /// Filled with the user state, like `unplayed_item_count`.
+    #[sqlx(skip)]
+    pub played_percentage: Option<f64>,
     #[sqlx(skip)]
     pub sources: Option<Vec<Media>>,
+    /// The stream addons whose rows [`Media::streams`] may serve, in the
+    /// user's priority order. Set by `AddonService::refresh_streams` (or from
+    /// `AddonService::stream_scope`); `None` serves every addon's current rows.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub stream_scope: Option<std::sync::Arc<[Uuid]>>,
     /// When this source represents a stream group in a filtered result,
     /// holds the group UUID to expose as the client-facing source ID.
     #[sqlx(skip)]
@@ -1507,12 +1896,27 @@ pub struct Media {
     pub user_state: Option<super::UserMediaState>,
     #[sqlx(skip)]
     pub relations: Option<Vec<(MediaRelation, Media)>>,
-    /// Preloaded direct parent (season, album, channel, etc.).
+    /// Fields no addon returns any more, written as NULL by
+    /// [`Media::upsert`]: the upsert otherwise keeps a stored value for NULL.
     #[sqlx(skip)]
-    pub parent: Option<Box<Media>>,
-    /// Preloaded grandparent (series, artist, etc.).
+    #[serde(skip)]
+    pub cleared: Vec<ClearedField>,
+    /// Preloaded direct parent (season, album, channel, etc.). `Arc`, not
+    /// `Box`: this gets cloned once per child when fanning out a season's/
+    /// series' children (see `process_meta_item_inner`), and a `Box` clone
+    /// there deep-copies the whole stub — including any embedded relations —
+    /// into every single child instead of sharing one allocation.
     #[sqlx(skip)]
-    pub grandparent: Option<Box<Media>>,
+    pub parent: Option<Arc<Media>>,
+    /// Preloaded grandparent (series, artist, etc.). See `parent` for why
+    /// this is `Arc` rather than `Box`.
+    #[sqlx(skip)]
+    pub grandparent: Option<Arc<Media>>,
+    /// Provider text in other users' languages, written to
+    /// `media_translations` by [`Media::upsert`].
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub translations: Vec<super::TranslatedText>,
 
     // stream
     #[sqlx(json(nullable))]
@@ -1538,6 +1942,8 @@ pub struct Media {
     pub collection_default_sort: Option<Vec<sdks::remux::ItemSortBy>>,
     #[sqlx(json(nullable))]
     pub collection_default_sort_order: Option<Vec<sdks::remux::SortOrder>>,
+    #[sqlx(json(nullable))]
+    pub collection_image_config: Option<sdks::remux::CollectionImageConfig>,
 
     // IPTV / Live TV
     pub live_start: Option<NaiveDateTime>,
@@ -1765,7 +2171,7 @@ impl Media {
     /// albums, episodes, seasons, and TV programs, storing them as `self.parent` /
     /// `self.grandparent`. The API layer reads titles and image tags from those
     /// preloaded records instead of from flat denormalised fields.
-    pub async fn preload_parents(db: &SqlitePool, records: &mut Vec<Self>) {
+    pub async fn preload_parents(db: &SqlitePool, records: &mut [Self]) {
         let ids_needed: Vec<Uuid> = records
             .iter()
             .filter(|m| {
@@ -1852,21 +2258,29 @@ impl Media {
                 .await
                 .unwrap_or_default();
 
-        // Build a synthetic Media stub from a ParentRow + its images.
-        let make_stub =
-            |row: &ParentRow, images: super::image::MediaImages| -> Box<Media> {
+        // One stub per parent, shared by every record that points at it: a
+        // season's parent and grandparent are the same series, and a page of
+        // episodes shares one season and one series. Handing each parent's
+        // images out once (by removing them) left every later record with an
+        // image-less series stub, so seasons and most episodes went out
+        // without `SeriesPrimaryImageTag` and clients could not fall back to
+        // the series poster.
+        let stubs: HashMap<Uuid, Arc<Media>> = parent_map
+            .into_iter()
+            .map(|(id, row)| {
                 let mut m = Media::default();
                 m.id = row.id;
                 m.title = row
                     .title
                     .clone();
                 m.channel_number = row.channel_number;
-                m.external_ids = row
-                    .external_ids
-                    .clone();
-                m.images = images;
-                Box::new(m)
-            };
+                m.external_ids = row.external_ids;
+                m.images = parent_images
+                    .remove(&id)
+                    .unwrap_or_default();
+                (id, Arc::new(m))
+            })
+            .collect();
 
         for media in records.iter_mut() {
             if !matches!(
@@ -1912,11 +2326,11 @@ impl Media {
 
     /// Build a minimal Media stub with just id and title — used when preloaded
     /// parent/grandparent data is constructed inline rather than fetched from DB.
-    pub fn stub(id: Uuid, title: impl Into<String>) -> Box<Self> {
+    pub fn stub(id: Uuid, title: impl Into<String>) -> Arc<Self> {
         let mut m = Self::default();
         m.id = id;
         m.title = title.into();
-        Box::new(m)
+        Arc::new(m)
     }
 
     pub fn parse_smart_filter(&self) -> Option<&remux_sdks::remux::CollectionFilter> {
@@ -1931,6 +2345,29 @@ impl Media {
                 .map(|si| &si.descriptor),
             Some(crate::stream::StreamDescriptor::Http { .. })
         )
+    }
+
+    /// On-demand subtitle extraction reads the whole file, so it only runs for
+    /// sources whose OpenDAL addon has opted in.
+    pub async fn allows_subtitle_extraction(&self, db: &SqlitePool) -> bool {
+        let Some(addon_id) = self
+            .stream_info
+            .as_ref()
+            .and_then(|si| {
+                si.addon_id
+                    .or_else(|| {
+                        si.descriptor
+                            .addon_id()
+                    })
+            })
+        else {
+            return false;
+        };
+        crate::addons::Addon::get(db, addon_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.subtitle_extraction)
     }
 
     pub fn media_source_protocol(&self) -> &'static str {
@@ -1957,13 +2394,58 @@ pub enum MediaError {
     ValidationError(String),
 }
 
+// `json_extract` returns SQLite's INTEGER storage class for a numeric JSON
+// value — comparing that against a TEXT-bound '123' never matches (SQLite
+// doesn't coerce across storage classes in a bare `=`), so integer-valued
+// fields must bind as an integer, not a stringified one. Used by
+// `Media::find_by_external_ids` and `Media::resolve_ambiguous_external_id`;
+// `Media::dedupe_by_identity` hashes it as a group key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum IdValue {
+    Text(String),
+    Int(i64),
+}
+
 impl Media {
+    /// Series with in-progress episodes, including those outside the requested page.
+    pub async fn resumable_series_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT m.grandparent_id FROM user_media_state ums \
+             JOIN media m ON m.id = ums.media_id \
+             WHERE ums.user_id = ? AND ums.playback_position > 0 \
+             AND m.grandparent_id IS NOT NULL",
+        )
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
+        Ok(ids
+            .into_iter()
+            .collect())
+    }
+
     pub fn is_live(&self) -> bool {
-        self.kind == MediaKind::TvChannel
+        self.kind
+            .is_live_tv()
     }
 
     pub fn is_track(&self) -> bool {
         self.kind == MediaKind::Track
+    }
+
+    /// The last probe found an HLS playlist, which a URL need not show: a
+    /// relay such as Dispatcharr redirects its channel URL to one.
+    pub fn probes_as_hls(&self) -> bool {
+        self.probe_data
+            .as_ref()
+            .and_then(|probe| {
+                probe
+                    .container
+                    .as_ref()
+            })
+            .is_some_and(|container| container.is_hls_input())
     }
 
     pub fn full_title(&self) -> String {
@@ -2028,6 +2510,30 @@ impl Media {
         }
     }
 
+    /// `media_id_raw`, but for Season/Episode substitutes `ancestor_ext` (the
+    /// grandparent series' `external_ids`) in place of the row's own —
+    /// which for Season/Episode is normally empty (`custom_stremio_type`
+    /// aside), so leaving it as-is would let "Season 1" of two unrelated
+    /// shows collide on the same identity. Pass `None` when the ancestor
+    /// can't be loaded; the result then falls back to `media_id_raw()`.
+    ///
+    /// Used exclusively for identity-based `user_media_state` reattachment
+    /// (`UserMediaState::get_or_new` / `remap_orphaned_for`), not for
+    /// dedup — Season/Episode rows are never deduped against each other,
+    /// their ids are minted deterministically via `season_id`/`episode_id`.
+    pub fn identity_raw(
+        &self,
+        ancestor_ext: Option<&ExternalIds>,
+    ) -> super::MediaIdRaw {
+        let mut raw = self.media_id_raw();
+        if matches!(self.kind, MediaKind::Season | MediaKind::Episode) {
+            if let Some(ext) = ancestor_ext {
+                raw.external_ids = ext.clone();
+            }
+        }
+        raw
+    }
+
     /// All Stremio-formatted IDs this item could be requested under. Convenience wrapper
     /// over `ExternalIds::candidate_ids` that maps Season/Episode index fields correctly.
     pub fn candidate_ids(&self, grandparent_ext: Option<&ExternalIds>) -> Vec<String> {
@@ -2057,7 +2563,7 @@ impl Media {
         {
             if let Some(gp_id) = self.grandparent_id {
                 if let Some(gp) = Self::get_by_id(db, &gp_id).await? {
-                    self.grandparent = Some(Box::new(gp));
+                    self.grandparent = Some(Arc::new(gp));
                 }
             }
         }
@@ -2135,9 +2641,13 @@ impl Media {
         }
 
         let missing = match self.kind {
-            MediaKind::Movie | MediaKind::Series => (self
+            MediaKind::Season | MediaKind::Episode => self
+                .grandparent_id
+                .is_none()
+                .then_some("grandparent_id"),
+            MediaKind::Artist => (self
                 .external_ids
-                .imdb
+                .deezer_artist
                 .is_none()
                 && self
                     .external_ids
@@ -2193,26 +2703,16 @@ impl Media {
             )));
         }
 
-        if matches!(self.kind, MediaKind::Movie | MediaKind::Series) {
-            let raw = self.media_id_raw();
-            if raw
+        if matches!(self.kind, MediaKind::Movie | MediaKind::Series)
+            && self
+                .media_id_raw()
                 .canonical()
                 .is_none()
-            {
-                return Err(MediaError::ValidationError(format!(
-                    "{:?} '{}' has no canonical external ID — cannot assign stable UUID",
-                    self.kind, self.title,
-                )));
-            }
-            let expected = Uuid::from(&raw);
-            if expected != self.id
-                && !Self::ext_id_uuid_candidates(self).contains(&self.id)
-            {
-                return Err(MediaError::ValidationError(format!(
-                    "{:?} '{}' UUID mismatch: id={} expected={}",
-                    self.kind, self.title, self.id, expected
-                )));
-            }
+        {
+            return Err(MediaError::ValidationError(format!(
+                "{:?} '{}' has no canonical external ID",
+                self.kind, self.title,
+            )));
         }
         if self.kind == MediaKind::Person {
             if let Some(tmdb_id) = self
@@ -2233,6 +2733,87 @@ impl Media {
         }
 
         Ok(())
+    }
+
+    /// Brings the trailer rows of `owners` in line with their direct trailers:
+    /// writes the current ones and deletes those no longer listed. An owner
+    /// written without trailers (`None`) keeps its rows.
+    async fn sync_trailer_rows(db: &sqlx::SqlitePool, owners: &[&Media]) -> Result<()> {
+        let owners: Vec<&Media> = owners
+            .iter()
+            .copied()
+            .filter(|m| {
+                m.trailers
+                    .is_some()
+                    && m.kind != MediaKind::Trailer
+            })
+            .collect();
+        for chunk in owners.chunks(400) {
+            let rows: Vec<Media> = chunk
+                .iter()
+                .flat_map(|owner| {
+                    owner
+                        .trailers
+                        .iter()
+                        .flatten()
+                        .filter_map(|t| t.row(owner))
+                })
+                .collect();
+            if rows.is_empty() {
+                // Most owners never had a direct trailer: check with a read
+                // before taking the write lock for a delete of nothing.
+                let mut qb = sqlx::QueryBuilder::new(
+                    "SELECT EXISTS (SELECT 1 FROM media WHERE kind = 'trailer' AND parent_id IN (",
+                );
+                let mut sep = qb.separated(", ");
+                for owner in chunk {
+                    sep.push_bind(owner.id);
+                }
+                qb.push("))");
+                let any: bool = qb
+                    .build_query_scalar()
+                    .fetch_one(db)
+                    .await?;
+                if !any {
+                    continue;
+                }
+            } else {
+                Box::pin(Self::upsert(db, &rows)).await?;
+            }
+            let mut qb = sqlx::QueryBuilder::new(
+                "DELETE FROM media WHERE kind = 'trailer' AND parent_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for owner in chunk {
+                sep.push_bind(owner.id);
+            }
+            qb.push(")");
+            if !rows.is_empty() {
+                qb.push(" AND id NOT IN (");
+                let mut sep = qb.separated(", ");
+                for row in &rows {
+                    sep.push_bind(row.id);
+                }
+                qb.push(")");
+            }
+            qb.build()
+                .execute(db)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The trailer rows of `owner`, by name like Jellyfin's local trailers.
+    pub async fn trailer_rows(
+        db: &sqlx::SqlitePool,
+        owner: &Uuid,
+    ) -> Result<Vec<Media>> {
+        Ok(sqlx::query_as::<_, Media>(
+            "SELECT * FROM media WHERE kind = 'trailer' AND parent_id = ? ORDER BY title",
+        )
+        .bind(owner)
+        .fetch_all(db)
+        .await?)
     }
 
     pub async fn save(&mut self, db: &sqlx::SqlitePool) -> Result<()> {
@@ -2294,6 +2875,7 @@ impl Media {
             collection_latest_sort_digital = excluded.collection_latest_sort_digital,
             collection_default_sort = excluded.collection_default_sort,
             collection_default_sort_order = excluded.collection_default_sort_order,
+            collection_image_config = COALESCE(excluded.collection_image_config, media.collection_image_config),
             country = COALESCE(excluded.country, media.country),
             updated_at = excluded.updated_at,
             certification = excluded.certification,
@@ -2357,6 +2939,7 @@ impl Media {
         .bind(self.collection_latest_sort_digital)
         .bind(sqlx::types::Json(&self.collection_default_sort))
         .bind(sqlx::types::Json(&self.collection_default_sort_order))
+        .bind(sqlx::types::Json(&self.collection_image_config))
         .bind(&self.original_language)
         .bind(self.is_locked)
         .bind(sqlx::types::Json(&self.locked_fields))
@@ -2367,6 +2950,9 @@ impl Media {
         MediaImage::sync_from_media(db, self.id, &self.images)
             .await
             .ok();
+        if let Err(e) = Self::sync_trailer_rows(db, &[self]).await {
+            warn!(error = %e, id = %self.id, "failed to sync trailer rows");
+        }
 
         Ok(())
     }
@@ -2374,6 +2960,15 @@ impl Media {
     /// Invalidate the probe cache for a media source (e.g. after its URL changes).
     pub async fn clear_probe_data(db: &sqlx::SqlitePool, id: &Uuid) -> Result<()> {
         sqlx::query("UPDATE media SET probe_data = NULL WHERE id = ?1")
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear a description `save` would keep: it keeps the stored one over NULL.
+    pub async fn clear_description(db: &sqlx::SqlitePool, id: &Uuid) -> Result<()> {
+        sqlx::query("UPDATE media SET description = NULL WHERE id = ?1")
             .bind(id)
             .execute(db)
             .await?;
@@ -2491,12 +3086,18 @@ impl Media {
             return Ok(());
         }
 
-        let mut items: Vec<Self> = items
+        let items: Vec<Self> = items
             .iter()
             .filter(|item| match item.validate() {
                 Ok(()) => true,
                 Err(e) => {
-                    error!(error = %e, "skipping media item with invalid UUID");
+                    error!(
+                        error = %e,
+                        id = %item.id,
+                        kind = ?item.kind,
+                        title = %item.title,
+                        "skipping invalid media item"
+                    );
                     false
                 }
             })
@@ -2622,7 +3223,7 @@ impl Media {
                 custom_name = media.custom_name,
                 program_kind = excluded.program_kind,
                 original_language = COALESCE(excluded.original_language, media.original_language),
-                -- preserve user-set locks; never let a provider refresh overwrite them
+                -- preserve user-set locks and image config; never let a provider refresh overwrite them
                 is_locked = CASE WHEN media.id IS NOT NULL THEN media.is_locked ELSE excluded.is_locked END,
                 locked_fields = CASE WHEN media.id IS NOT NULL THEN media.locked_fields ELSE excluded.locked_fields END,
                 album_kind = COALESCE(excluded.album_kind, media.album_kind)",
@@ -2656,7 +3257,8 @@ impl Media {
                         .push_bind(img.height);
                 });
                 qb.push(
-                    " ON CONFLICT (media_id, image_type, image_index) DO UPDATE SET \
+                    " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
+                     DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
                        width = excluded.width, height = excluded.height \
                      WHERE media_images.path LIKE 'http%' \
@@ -2667,38 +3269,734 @@ impl Media {
                     .await?;
             }
 
+            for item in chunk
+                .iter()
+                .filter(|item| {
+                    !item
+                        .cleared
+                        .is_empty()
+                })
+            {
+                let mut qb = sqlx::QueryBuilder::new("UPDATE media SET ");
+                let mut sep = qb.separated(", ");
+                for field in &item.cleared {
+                    sep.push(format!("{field} = NULL"));
+                }
+                qb.push(" WHERE id = ")
+                    .push_bind(item.id);
+                qb.build()
+                    .execute(&mut *tx)
+                    .await?;
+            }
+
             tx.commit()
                 .await?;
         }
 
+        let owners: Vec<&Media> = items
+            .iter()
+            .collect();
+        if let Err(e) = Self::sync_trailer_rows(db, &owners).await {
+            warn!(error = %e, "failed to sync trailer rows");
+        }
+        let translations: Vec<(Uuid, super::TranslatedText)> = items
+            .iter()
+            .flat_map(|m| {
+                m.translations
+                    .iter()
+                    .map(|t| (m.id, t.clone()))
+            })
+            .collect();
+        if let Err(e) =
+            super::MediaTranslation::upsert_provider(db, &translations).await
+        {
+            warn!(error = %e, "failed to save media translations");
+        }
+
         Ok(())
+    }
+
+    /// Look up an existing DB row that shares any strong external ID with the
+    /// given kind/IDs, matching against *stored* `external_ids` directly
+    /// (indexed — see migration `202609030002`) rather than recomputing a
+    /// derived UUID from `ext`. Fixes the asymmetry where a stored row with
+    /// more external IDs than the incoming item was invisible to dedup: the
+    /// old scheme only ever generated candidate UUIDs from the incoming
+    /// item's own IDs, so a stored row that had *gained* an ID since it was
+    /// written (e.g. a Kitsu-only row later matched to an IMDB id) could never
+    /// be found by an incoming item that only knew the new ID.
+    ///
+    /// Covers every root-level kind that carries its own external id:
+    /// Movie/Series/TvProgram (imdb/tmdb/tvdb/kitsu/custom_stremio_id),
+    /// Artist (deezer_artist), Album/Track (deezer_album/deezer_track,
+    /// youtube_id). Returns `None` for Season/Episode (identity is
+    /// positional — see `Media::identity_raw`) and Person without querying.
+    ///
+    /// On multiple distinct matches (different IDs pointing at different
+    /// rows), the strongest ID wins (same priority as `stable_media_uuid`:
+    /// imdb ▸ custom_stremio_id ▸ tmdb ▸ tvdb ▸ kitsu, or deezer ▸ youtube_id
+    /// for music) and the conflict is logged — this is intentionally not
+    /// resolved by merging the rows.
+    /// Point remote results (search, catalog) that already exist locally at
+    /// their stored row: same kind, matching external id. The whole item is
+    /// replaced with the stored row, not just its id — a remote addon's
+    /// payload can drift from what's actually stored (a user's manual edit,
+    /// `is_locked`/`locked_fields`, images), and the moment a client opens
+    /// the item it gets the stored row anyway (`resolve_item` →
+    /// `get_by_id`), so showing the remote version in the interim is
+    /// actively misleading, not just differently fresh. The remote result's
+    /// `relations` (catalog membership, attached by the caller after
+    /// conversion) is preserved across the swap since it isn't a stored
+    /// column and carries no bearing on which row is correct.
+    ///
+    /// Remote results are minted with a fresh id per request and live in the
+    /// in-memory store for an hour. A client that keeps such an id, for
+    /// next-episode autoplay or a continue-watching entry, is left with a
+    /// dead one after that, or after a restart, and gets 404 on
+    /// `/shows/{id}/seasons` while the stored series is fine. Only results
+    /// with a matching row are rewritten; unknown items keep their id.
+    pub async fn adopt_existing_rows(db: &SqlitePool, items: &mut [Media]) {
+        let mut kinds: Vec<MediaKind> = Vec::new();
+        for m in items.iter() {
+            // `ExternalIds::is_empty()` only looks at imdb/tmdb/tvdb/custom —
+            // checking it here would skip Artist/Album/Track kinds, whose
+            // only identity is deezer_*/youtube_id, entirely.
+            // `external_id_fields` covers every kind correctly.
+            if !Self::external_id_fields(&m.kind, &m.external_ids).is_empty()
+                && !kinds.contains(&m.kind)
+            {
+                kinds.push(
+                    m.kind
+                        .clone(),
+                );
+            }
+        }
+        for kind in kinds {
+            let exts: Vec<ExternalIds> = items
+                .iter()
+                .filter(|m| m.kind == kind)
+                .map(|m| {
+                    m.external_ids
+                        .clone()
+                })
+                .collect();
+            let rows = Self::get_many_by_external_ids(db, &kind, &exts).await;
+            if rows.is_empty() {
+                continue;
+            }
+            for m in items
+                .iter_mut()
+                .filter(|m| m.kind == kind)
+            {
+                let fields = Self::external_id_fields(&kind, &m.external_ids);
+                let hit = fields
+                    .iter()
+                    .find_map(|field| {
+                        rows.iter()
+                            .find(|row| {
+                                Self::external_id_fields(&kind, &row.external_ids)
+                                    .contains(field)
+                            })
+                    });
+                if let Some(stored) = hit {
+                    let relations = m
+                        .relations
+                        .take();
+                    *m = stored.clone();
+                    m.relations = relations;
+                }
+            }
+        }
+        // A swapped-in stored row carries none of the remote result's
+        // preloaded parent/grandparent stubs (Track/Album's artist/album
+        // name and artwork, Episode/Season/TvProgram's series) — re-run
+        // unconditionally so the invariant holds regardless of whether the
+        // caller already preloaded before calling this.
+        Self::preload_parents(db, items).await;
+    }
+
+    /// Appends `kind = ? AND (json_extract(external_ids, '$.a') = ? OR
+    /// json_extract(external_ids, '$.b') = ? OR ...)` for `fields` (which
+    /// must be non-empty) to `qb`. Shared by every external-id lookup below
+    /// so the WHERE-clause shape lives in exactly one place.
+    fn push_external_id_where(
+        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+        kind: &MediaKind,
+        fields: &[(&'static str, IdValue)],
+    ) {
+        qb.push("kind = ");
+        qb.push_bind(kind.to_string());
+        qb.push(" AND (");
+        for (i, (path, value)) in fields
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                qb.push(" OR ");
+            }
+            qb.push("json_extract(external_ids, '")
+                .push(path)
+                .push("') = ");
+            match value {
+                IdValue::Text(s) => qb.push_bind(s.clone()),
+                IdValue::Int(n) => qb.push_bind(*n),
+            };
+        }
+        qb.push(")");
+    }
+
+    /// Like `find_by_external_ids`, but for many items of the same `kind`
+    /// at once — one query (per `SQLITE_VAR_LIMIT` chunk) instead of one per
+    /// `ext`. Returns every stored row (images included) that shares any
+    /// external id with any of `exts`; callers match each of their own
+    /// items against this set themselves; matches only need to be
+    /// deduplicated, not returned in caller order.
+    async fn get_many_by_external_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        exts: &[ExternalIds],
+    ) -> Vec<Media> {
+        let mut wanted: Vec<(&'static str, IdValue)> = Vec::new();
+        for ext in exts {
+            for field in Self::external_id_fields(kind, ext) {
+                if !wanted.contains(&field) {
+                    wanted.push(field);
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for chunk in wanted.chunks(SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new("SELECT * FROM media WHERE ");
+            Self::push_external_id_where(&mut qb, kind, chunk);
+            let mut rows: Vec<Media> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|m| m.id)
+                .collect();
+            let mut images = MediaImage::get_for_media_ids(db, &ids)
+                .await
+                .unwrap_or_default();
+            for row in &mut rows {
+                row.images = images
+                    .remove(&row.id)
+                    .unwrap_or_default();
+            }
+            out.extend(rows);
+        }
+        out
+    }
+
+    /// `(json path, bound value)` pairs identifying `ext` for `kind`, in
+    /// priority order.
+    fn external_id_fields(
+        kind: &MediaKind,
+        ext: &ExternalIds,
+    ) -> Vec<(&'static str, IdValue)> {
+        // (json path, bound value) in priority order — mirrors stable_media_uuid
+        // for Movie/Series/TvProgram; Artist/Album/Track have no priority
+        // conflict since each carries at most one provider's id in practice.
+        let mut id_fields: Vec<(&'static str, IdValue)> = Vec::with_capacity(5);
+        match kind {
+            MediaKind::Movie | MediaKind::Series | MediaKind::TvProgram => {
+                if let Some(ref imdb) = ext.imdb {
+                    id_fields.push(("$.imdb", IdValue::Text(imdb.to_string())));
+                }
+                if let Some(ref cid) = ext.custom_stremio_id {
+                    id_fields.push(("$.custom_stremio_id", IdValue::Text(cid.clone())));
+                }
+                if let Some(tmdb) = ext.tmdb {
+                    id_fields.push(("$.tmdb", IdValue::Int(tmdb)));
+                }
+                if let Some(tvdb) = ext.tvdb {
+                    id_fields.push(("$.tvdb", IdValue::Int(tvdb)));
+                }
+                if let Some(kitsu) = ext.kitsu {
+                    id_fields.push(("$.kitsu", IdValue::Int(kitsu)));
+                }
+            }
+            MediaKind::Artist => {
+                if let Some(id) = ext.deezer_artist {
+                    id_fields.push(("$.deezer_artist", IdValue::Int(id)));
+                }
+            }
+            MediaKind::Album => {
+                if let Some(id) = ext.deezer_album {
+                    id_fields.push(("$.deezer_album", IdValue::Int(id)));
+                }
+                if let Some(ref yid) = ext.youtube_id {
+                    id_fields.push(("$.youtube_id", IdValue::Text(yid.clone())));
+                }
+            }
+            MediaKind::Track => {
+                if let Some(id) = ext.deezer_track {
+                    id_fields.push(("$.deezer_track", IdValue::Int(id)));
+                }
+                if let Some(ref yid) = ext.youtube_id {
+                    id_fields.push(("$.youtube_id", IdValue::Text(yid.clone())));
+                }
+            }
+            // Season/Episode identity is positional (parent series + index),
+            // not a single external id — never deduped this way, their ids
+            // are minted deterministically via `season_id`/`episode_id`.
+            _ => {}
+        }
+        id_fields
+    }
+
+    /// Keeps the first item of every group of items that are the same media —
+    /// same id, or same kind and any external id `adopt_existing_rows`
+    /// matches stored rows on. Transitive: `{tmdb}`, `{tmdb, imdb}`, `{imdb}`
+    /// is one group although the first and last share nothing, because they
+    /// would all resolve to one stored item. Kept items stay in input order.
+    pub fn dedupe_by_identity(items: Vec<Media>) -> Vec<Media> {
+        Self::dedupe_by_identity_with(
+            items
+                .into_iter()
+                .map(|m| (m, ()))
+                .collect(),
+            |_, _| {},
+        )
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+    }
+
+    /// `dedupe_by_identity` for items that carry a value, such as a search
+    /// rank: a dropped item's value is folded into the kept one with `fold`.
+    pub fn dedupe_by_identity_with<T>(
+        items: Vec<(Media, T)>,
+        mut fold: impl FnMut(&mut T, T),
+    ) -> Vec<(Media, T)> {
+        // Union-find over indices. A union always hangs the higher root under
+        // the lower one, so every group's root is its first item.
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let (a, b) = (root(parent, a), root(parent, b));
+            parent[a.max(b)] = a.min(b);
+        }
+        let mut parent: Vec<usize> = (0..items.len()).collect();
+        let mut by_id: HashMap<Uuid, usize> = HashMap::with_capacity(items.len());
+        let mut by_ext: HashMap<
+            (std::mem::Discriminant<MediaKind>, &'static str, IdValue),
+            usize,
+        > = HashMap::with_capacity(items.len());
+        for (i, (m, _)) in items
+            .iter()
+            .enumerate()
+        {
+            if let Some(j) = by_id.insert(m.id, i) {
+                union(&mut parent, i, j);
+            }
+            let kind = std::mem::discriminant(&m.kind);
+            for (path, value) in Self::external_id_fields(&m.kind, &m.external_ids) {
+                if let Some(j) = by_ext.insert((kind, path, value), i) {
+                    union(&mut parent, i, j);
+                }
+            }
+        }
+        let roots: Vec<usize> = (0..items.len())
+            .map(|i| root(&mut parent, i))
+            .collect();
+        // A group's root is its first item, so it is already in `kept` by the
+        // time a later member folds into it.
+        let mut kept: Vec<(Media, T)> = Vec::new();
+        let mut slot: HashMap<usize, usize> = HashMap::new();
+        for (i, (m, value)) in items
+            .into_iter()
+            .enumerate()
+        {
+            if roots[i] == i {
+                slot.insert(i, kept.len());
+                kept.push((m, value));
+            } else {
+                fold(&mut kept[slot[&roots[i]]].1, value);
+            }
+        }
+        kept
+    }
+
+    /// Drops a movie or series that repeats an earlier one's title and year
+    /// with ids that can't tell them apart: TMDB's search lists no IMDb id
+    /// and a Stremio addon's no TMDB id, so `dedupe_by_identity` sees two
+    /// titles where there is one. Two with different ids for the same
+    /// provider stay apart (two 2010 films called Frozen), as do any without
+    /// a year. The first, from the higher-priority addon, is kept as it is.
+    pub fn dedupe_by_title_year(items: Vec<Media>) -> Vec<Media> {
+        Self::dedupe_by_title_year_with(
+            items
+                .into_iter()
+                .map(|m| (m, ()))
+                .collect(),
+            |_, _| {},
+        )
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+    }
+
+    /// `dedupe_by_title_year` for items that carry a value; see
+    /// `dedupe_by_identity_with`.
+    pub fn dedupe_by_title_year_with<T>(
+        items: Vec<(Media, T)>,
+        mut fold: impl FnMut(&mut T, T),
+    ) -> Vec<(Media, T)> {
+        type Key = (std::mem::Discriminant<MediaKind>, String, i32);
+        let key = |m: &Media| -> Option<Key> {
+            if !matches!(m.kind, MediaKind::Movie | MediaKind::Series) {
+                return None;
+            }
+            let year = m
+                .released_at?
+                .year();
+            Some((
+                std::mem::discriminant(&m.kind),
+                m.title
+                    .trim()
+                    .to_lowercase(),
+                year,
+            ))
+        };
+        // Per kept item: its ids, and those of every item folded into it.
+        let mut kept: Vec<(Media, T, Vec<(&'static str, IdValue)>)> = Vec::new();
+        for (item, value) in items {
+            let ids = Self::external_id_fields(&item.kind, &item.external_ids);
+            let duplicate_of = key(&item).and_then(|k| {
+                kept.iter()
+                    .position(|(other, _, other_ids)| {
+                        key(other).as_ref() == Some(&k)
+                            && !ids
+                                .iter()
+                                .any(|(path, value)| {
+                                    other_ids
+                                        .iter()
+                                        .any(|(p, v)| p == path && v != value)
+                                })
+                    })
+            });
+            match duplicate_of {
+                Some(i) => {
+                    let (_, kept_value, kept_ids) = &mut kept[i];
+                    fold(kept_value, value);
+                    kept_ids.extend(ids);
+                }
+                None => kept.push((item, value, ids)),
+            }
+        }
+        kept.into_iter()
+            .map(|(m, value, _)| (m, value))
+            .collect()
+    }
+
+    /// The episode at `season`/`episode` of `series_id`, by number alone.
+    /// Importers use it once they have matched the series by its ids.
+    pub async fn find_episode_id(
+        db: &SqlitePool,
+        series_id: Uuid,
+        season: i64,
+        episode: i64,
+    ) -> Result<Option<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM media WHERE kind = 'episode' AND grandparent_id = ? \
+             AND parent_idx = ? AND idx = ? LIMIT 1",
+        )
+        .bind(series_id)
+        .bind(season)
+        .bind(episode)
+        .fetch_optional(db)
+        .await?)
+    }
+
+    /// [`Self::find_episode_id`] for every episode of `series_ids` at once,
+    /// keyed by `(series, season, episode)`.
+    pub async fn episode_ids_by_number(
+        db: &SqlitePool,
+        series_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, i64, i64), Uuid>> {
+        let mut out = HashMap::new();
+        for chunk in series_ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, grandparent_id, parent_idx, idx FROM media \
+                 WHERE kind = 'episode' AND parent_idx IS NOT NULL AND idx IS NOT NULL \
+                 AND grandparent_id IN (",
+            );
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<(Uuid, Uuid, i64, i64)> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (id, series, season, episode) in rows {
+                out.entry((series, season, episode))
+                    .or_insert(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::find_by_external_ids`] for many items of one `kind`: entry `i`
+    /// is what it returns for `exts[i]`. Each distinct id is matched once, in
+    /// a few queries in total; only an item whose ids point at more than one
+    /// row falls back to the single lookup, which settles the tie.
+    pub async fn find_many_by_external_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        exts: &[ExternalIds],
+    ) -> Result<Vec<Option<Uuid>>> {
+        let mut wanted: Vec<(&'static str, IdValue)> = Vec::new();
+        let mut index: HashMap<(&'static str, IdValue), usize> = HashMap::new();
+        let fields: Vec<Vec<usize>> = exts
+            .iter()
+            .map(|ext| {
+                Self::external_id_fields(kind, ext)
+                    .into_iter()
+                    .map(|field| {
+                        *index
+                            .entry(field.clone())
+                            .or_insert_with(|| {
+                                wanted.push(field);
+                                wanted.len() - 1
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // One `SELECT` per id, tagged with its index, so each id's matches are
+        // exactly what the single lookup's `OR` of the same tests finds. Kept
+        // under SQLite's compound-select limit (500) and variable limit.
+        let mut matches: Vec<Vec<Uuid>> = vec![Vec::new(); wanted.len()];
+        for (n, chunk) in wanted
+            .chunks(400)
+            .enumerate()
+        {
+            let mut qb = sqlx::QueryBuilder::new("");
+            for (i, (path, value)) in chunk
+                .iter()
+                .enumerate()
+            {
+                if i > 0 {
+                    qb.push(" UNION ALL ");
+                }
+                qb.push(format!("SELECT {} AS f, id FROM media WHERE ", n * 400 + i));
+                Self::push_external_id_where(&mut qb, kind, &[(*path, value.clone())]);
+            }
+            let rows: Vec<(i64, Uuid)> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            for (f, id) in rows {
+                matches[f as usize].push(id);
+            }
+        }
+
+        let mut ambiguous: HashMap<&[usize], Option<Uuid>> = HashMap::new();
+        let mut out = Vec::with_capacity(exts.len());
+        for (ext, fields) in exts
+            .iter()
+            .zip(&fields)
+        {
+            let mut rows: Vec<Uuid> = Vec::new();
+            for id in fields
+                .iter()
+                .flat_map(|f| &matches[*f])
+            {
+                if !rows.contains(id) {
+                    rows.push(*id);
+                }
+            }
+            out.push(match rows.len() {
+                0 => None,
+                1 => Some(rows[0]),
+                _ => match ambiguous.get(fields.as_slice()) {
+                    Some(id) => *id,
+                    None => {
+                        let id = Self::find_by_external_ids(db, kind, ext).await;
+                        ambiguous.insert(fields.as_slice(), id);
+                        id
+                    }
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn find_by_external_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        ext: &ExternalIds,
+    ) -> Option<Uuid> {
+        let id_fields = Self::external_id_fields(kind, ext);
+        if id_fields.is_empty() {
+            return None;
+        }
+
+        let mut qb = sqlx::QueryBuilder::new("SELECT DISTINCT id FROM media WHERE ");
+        Self::push_external_id_where(&mut qb, kind, &id_fields);
+
+        let rows: Vec<Uuid> = qb
+            .build_query_scalar()
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+
+        match rows.len() {
+            0 => None,
+            1 => Some(rows[0]),
+            // Ambiguous match is rare (multiple distinct rows share an
+            // external id) — extracted into its own `Box::pin`'d fn so its
+            // locals live in a separately heap-allocated future rather than
+            // being inlined into this function's state machine. Inlined
+            // here, the extra QueryBuilder/query locals would be counted
+            // into every caller's stack footprint even on the common
+            // single-match path (the same state-machine-bloat shape that
+            // caused the `get_by_filter_inner` stack overflow) — and this
+            // function sits directly in the search-result playback path
+            // (`resolve_item` -> `persist_from_store`), which a
+            // library-browsed item's fast path never touches.
+            _ => {
+                Box::pin(Self::resolve_ambiguous_external_id(
+                    db, kind, rows, id_fields,
+                ))
+                .await
+            }
+        }
+    }
+
+    /// Every existing row that shares any external ID with `ext`, unlike
+    /// `find_by_external_ids` which collapses an ambiguous match down to a
+    /// single winner. Used to find the *other* row(s) a winner's upsert
+    /// collided with, so they can be merged away instead of left to collide
+    /// again on every future refresh.
+    async fn find_all_by_external_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        ext: &ExternalIds,
+    ) -> Vec<Uuid> {
+        let id_fields = Self::external_id_fields(kind, ext);
+        if id_fields.is_empty() {
+            return Vec::new();
+        }
+        let mut qb = sqlx::QueryBuilder::new("SELECT DISTINCT id FROM media WHERE ");
+        Self::push_external_id_where(&mut qb, kind, &id_fields);
+        qb.build_query_scalar()
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Recovers from a root-media upsert that failed because one of
+    /// `media`'s external IDs is already uniquely owned by a *different*
+    /// row than the one it was about to be written to (see the winner-pick
+    /// in `find_existing_id_by_ext`/`resolve_ambiguous_external_id` — it can
+    /// only ever redirect onto one row, so a second, disjoint match is left
+    /// dangling until an incoming item's ID set spans both). SQLite's
+    /// `ON CONFLICT DO UPDATE` can't resolve that: it only redirects the
+    /// initial insert-vs-PK conflict, not a unique-index collision the
+    /// UPDATE's own `SET` introduces, so the upsert fails outright and
+    /// would otherwise repeat identically on every future refresh.
+    ///
+    /// Finds the other row(s) still holding one of `media`'s external IDs
+    /// and merges each into `media.id`: reparents its children/watch
+    /// state/relations (the same cascade used for id-remap-before-insert),
+    /// then deletes it. Returns `true` if a conflicting row was found and
+    /// merged, so the caller can retry the upsert once.
+    pub async fn merge_conflicting_duplicate(db: &SqlitePool, media: &Self) -> bool {
+        let matches =
+            Self::find_all_by_external_ids(db, &media.kind, &media.external_ids).await;
+        let mut merged_any = false;
+        for loser_id in matches {
+            if loser_id == media.id {
+                continue;
+            }
+            if let Err(e) =
+                Self::cascade_update_parent_refs(db, loser_id, media.id).await
+            {
+                warn!(loser = %loser_id, winner = %media.id, error = %e,
+                    "cascade_update_parent_refs failed during duplicate merge");
+                continue;
+            }
+            if let Err(e) = Self::delete(db, &loser_id).await {
+                warn!(loser = %loser_id, winner = %media.id, error = %e,
+                    "failed to delete merged duplicate row");
+                continue;
+            }
+            warn!(loser = %loser_id, winner = %media.id, kind = %media.kind,
+                "merged duplicate root media row sharing an external id");
+            merged_any = true;
+        }
+        merged_any
+    }
+
+    async fn resolve_ambiguous_external_id(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        rows: Vec<Uuid>,
+        id_fields: Vec<(&'static str, IdValue)>,
+    ) -> Option<Uuid> {
+        // Same WHERE as the caller, but ranked by priority via
+        // `ORDER BY CASE ... END LIMIT 1` — one query picks the
+        // strongest match directly, instead of probing each field
+        // with a separate round trip.
+        let mut qb = sqlx::QueryBuilder::new("SELECT id FROM media WHERE ");
+        Self::push_external_id_where(&mut qb, kind, &id_fields);
+        qb.push(" ORDER BY CASE");
+        for (i, (path, value)) in id_fields
+            .iter()
+            .enumerate()
+        {
+            qb.push(" WHEN json_extract(external_ids, '")
+                .push(path)
+                .push("') = ");
+            match value {
+                IdValue::Text(s) => qb.push_bind(s.clone()),
+                IdValue::Int(n) => qb.push_bind(*n),
+            };
+            qb.push(format!(" THEN {i}"));
+        }
+        qb.push(" ELSE 999 END LIMIT 1");
+
+        let winner: Option<Uuid> = qb
+            .build_query_scalar()
+            .fetch_optional(db)
+            .await
+            .unwrap_or(None);
+        if let Some(id) = winner {
+            warn!(
+                ?rows,
+                winner = %id,
+                kind = %kind,
+                "find_by_external_ids: incoming item's IDs point at multiple distinct rows; \
+                 strongest ID wins"
+            );
+        }
+        winner
     }
 
     /// Look up an existing DB row that shares any external ID with `self`.
     /// Returns the existing row's UUID so the caller can adopt it before upserting,
     /// preventing duplicate rows when the same content arrives with different canonical IDs.
     ///
-    /// Only called for root-level items (Movie, Series, Artist, Album, Track).
-    /// Season / Episode deduplication uses `(parent_id, kind, idx)` instead.
+    /// Only meaningful for root-level items (Movie, Series, TvProgram, Artist,
+    /// Album, Track) — see `find_by_external_ids`. Season/Episode
+    /// deduplication uses `(parent_id, kind, idx)` instead.
     pub async fn find_existing_id_by_ext(db: &SqlitePool, item: &Self) -> Option<Uuid> {
-        let candidates = Self::ext_id_uuid_candidates(item);
-        if candidates.is_empty() {
-            return None;
-        }
-        let placeholders = candidates
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("SELECT id FROM media WHERE id IN ({placeholders}) LIMIT 1");
-        let mut q = sqlx::query_scalar::<_, Uuid>(&sql);
-        for uuid in &candidates {
-            q = q.bind(*uuid);
-        }
-        q.fetch_optional(db)
-            .await
-            .ok()
-            .flatten()
+        Self::find_by_external_ids(db, &item.kind, &item.external_ids).await
     }
 
     /// Compute all candidate UUIDs an existing DB row could have been stored under
@@ -2799,16 +4097,74 @@ impl Media {
         Ok(())
     }
 
+    /// Removes the episodes of `series_id` that a refresh renumbered, as
+    /// Jellyfin's `RemoveObsoleteEpisodes` does: a stored episode the refresh
+    /// didn't write, whose TMDB, TVDB or IMDb id the refresh wrote under
+    /// another number (TMDB moved S1E13 to S2E1). Its watch state and
+    /// playlist/collection entries move to the episode it became. An episode
+    /// that is merely missing from this refresh stays, so nothing disappears
+    /// because a source left it out. `written` are the episodes the refresh
+    /// wrote; returns how many were removed.
+    pub async fn remove_renumbered_episodes(
+        db: &SqlitePool,
+        series_id: Uuid,
+        series_ext: &ExternalIds,
+        written: &[Media],
+    ) -> Result<usize> {
+        let stored: Vec<(Uuid, ExternalIds)> = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, external_ids FROM media WHERE grandparent_id = ? AND kind = 'episode'",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .filter_map(|(id, ext)| Some((id, serde_json::from_str(&ext).ok()?)))
+        .collect();
+        let moves = renumbered_episodes(&stored, written);
+        for &(old_id, new) in &moves {
+            super::UserMediaState::move_rows(db, old_id, new, series_ext).await?;
+            let _permit = DB_WRITE_SEMAPHORE
+                .acquire()
+                .await
+                .unwrap();
+            let mut tx = db
+                .begin()
+                .await?;
+            sqlx::query(
+                "UPDATE OR IGNORE media_relations SET right_media_id = ? WHERE right_media_id = ?",
+            )
+            .bind(new.id)
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM media_relations WHERE left_media_id = ?")
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM media WHERE id = ?")
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit()
+                .await?;
+        }
+        Ok(moves.len())
+    }
+
     /// Return items of the same kind that share genres with `source_id`, scored by
-    /// genre overlap count (descending).  Both `genre` and `music_genre` kinds are
-    /// included.  Returns empty for episodes and items with no genres (matching
-    /// Jellyfin behaviour).
+    /// the summed rarity of the shared genres (descending).  A genre's weight is
+    /// `ln((N + 1) / n)`, where `N` is the number of items of this kind and `n`
+    /// the number of them that carry the genre, so sharing a niche genre counts for
+    /// more than sharing one most of the library has.  Both `genre` and
+    /// `music_genre` kinds are included.  Returns empty for episodes and items
+    /// with no genres (matching Jellyfin behaviour).
     pub async fn get_similar_by_genres(
         db: &SqlitePool,
         source_id: &Uuid,
+        user: &super::User,
         limit: u32,
         offset: u32,
-    ) -> Result<(Vec<(Uuid, i64)>, i64)> {
+    ) -> Result<(Vec<(Uuid, f64)>, i64)> {
         // Get the source item's kind — only primary media types are supported.
         let kind_str: Option<String> =
             sqlx::query_scalar("SELECT kind FROM media WHERE id = ?")
@@ -2825,6 +4181,12 @@ impl Media {
             return Ok((vec![], 0));
         }
 
+        // The user's policy decides which titles may show up. It goes into the
+        // query that picks the page, so hidden titles never take a slot and the
+        // total leaves them out. Containers are exempt (AGENTS.md).
+        let policy = user_policy_filter(user)
+            .filter(|_| !kinds_are_container_only(std::slice::from_ref(&kind)));
+
         // Collect genre IDs shared with the source item (both genre + music_genre).
         let genre_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT mr.right_media_id FROM media_relations mr \
@@ -2838,12 +4200,80 @@ impl Media {
             return Ok((vec![], 0));
         }
 
+        // How many items of this kind carry each shared genre, and how many
+        // items of this kind there are, to weight each genre by its rarity.
+        // They only move when the library does, so they are cached briefly
+        // rather than counted again on every request.
+        let cached: Vec<(Uuid, (i64, i64))> = genre_ids
+            .iter()
+            .filter_map(|gid| {
+                SIMILAR_GENRE_COUNTS
+                    .get(&(kind_str.clone(), *gid))
+                    .map(|counts| (*gid, counts))
+            })
+            .collect();
+        let (df, kind_total): (HashMap<Uuid, i64>, i64) = if cached.len()
+            == genre_ids.len()
+        {
+            let kind_total = cached
+                .iter()
+                .map(|(_, (_, total))| *total)
+                .max()
+                .unwrap_or(0);
+            (
+                cached
+                    .into_iter()
+                    .map(|(gid, (n, _))| (gid, n))
+                    .collect(),
+                kind_total,
+            )
+        } else {
+            let mut df_qb = sqlx::QueryBuilder::new(
+                "SELECT mr.right_media_id, COUNT(*) FROM media_relations mr \
+                 JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+            );
+            df_qb.push_bind(&kind_str);
+            df_qb.push(" WHERE mr.right_media_id IN (");
+            let mut sep = df_qb.separated(", ");
+            for gid in &genre_ids {
+                sep.push_bind(*gid);
+            }
+            df_qb.push(") GROUP BY mr.right_media_id");
+            let df: HashMap<Uuid, i64> = df_qb
+                .build_query_as::<(Uuid, i64)>()
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .collect();
+            let kind_total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE kind = ?")
+                    .bind(&kind_str)
+                    .fetch_one(db)
+                    .await?;
+            for gid in &genre_ids {
+                let n = df
+                    .get(gid)
+                    .copied()
+                    .unwrap_or(0);
+                SIMILAR_GENRE_COUNTS.insert((kind_str.clone(), *gid), (n, kind_total));
+            }
+            (df, kind_total)
+        };
+        let weight = |gid: &Uuid| {
+            let n = df
+                .get(gid)
+                .copied()
+                .unwrap_or(1)
+                .max(1) as f64;
+            ((kind_total as f64 + 1.0) / n).ln()
+        };
+
         // Drive from media_relations using idx_media_relations_right_left so we
         // only visit rows that share one of the target genres, then join to media
         // by primary key to filter by kind. genre_ids are already filtered to
         // genre/music_genre kinds by the query above, so no JOIN back to media g
         // is needed.
-        let base = "SELECT mr.left_media_id as id, COUNT(DISTINCT mr.right_media_id) as score \
+        let base = "SELECT mr.left_media_id as id \
                     FROM media_relations mr \
                     JOIN media m ON m.id = mr.left_media_id AND m.kind = ";
 
@@ -2858,14 +4288,34 @@ impl Media {
         for gid in &genre_ids {
             sep.push_bind(*gid);
         }
-        count_qb.push(") GROUP BY mr.left_media_id) sub");
+        count_qb.push(")");
+        if let Some(policy) = &policy {
+            count_qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
+            push_policy_conditions(&mut count_qb, policy);
+            count_qb.push(")");
+        }
+        count_qb.push(" GROUP BY mr.left_media_id) sub");
         let total: i64 = count_qb
             .build_query_scalar()
             .fetch_one(db)
             .await?;
 
-        // Fetch scored page.
-        let mut qb = sqlx::QueryBuilder::new(base);
+        // Fetch scored page. A (left, right) pair is unique for genres (no
+        // role), so summing per relation row counts each shared genre once.
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT mr.left_media_id as id, SUM(CASE mr.right_media_id",
+        );
+        for gid in &genre_ids {
+            qb.push(" WHEN ");
+            qb.push_bind(*gid);
+            qb.push(" THEN ");
+            qb.push_bind(weight(gid));
+        }
+        qb.push(
+            " ELSE 0 END) as score \
+             FROM media_relations mr \
+             JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+        );
         qb.push_bind(&kind_str);
         qb.push(" AND m.id != ");
         qb.push_bind(source_id);
@@ -2874,12 +4324,20 @@ impl Media {
         for gid in &genre_ids {
             sep.push_bind(*gid);
         }
-        qb.push(") GROUP BY mr.left_media_id ORDER BY score DESC LIMIT ");
+        qb.push(")");
+        if let Some(policy) = &policy {
+            qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
+            push_policy_conditions(&mut qb, policy);
+            qb.push(")");
+        }
+        qb.push(
+            " GROUP BY mr.left_media_id ORDER BY score DESC, mr.left_media_id LIMIT ",
+        );
         qb.push_bind(limit as i64);
         qb.push(" OFFSET ");
         qb.push_bind(offset as i64);
 
-        let scored: Vec<(Uuid, i64)> = qb
+        let scored: Vec<(Uuid, f64)> = qb
             .build_query_as()
             .fetch_all(db)
             .await?;
@@ -3213,6 +4671,81 @@ impl Media {
             .await?)
     }
 
+    /// Ids of the `items` that `user`'s policy hides from them.
+    ///
+    /// Library listings apply the policy inside their SQL query. Item lookups
+    /// and playback don't go through a listing, so they ask that same query
+    /// about their items here. Only titles are checked:
+    /// containers, people, genres and the like always pass, and a stream is
+    /// judged by the title it belongs to. A title without a database row can't
+    /// be checked and counts as hidden.
+    pub async fn hidden_by_policy(
+        db: &SqlitePool,
+        user: &super::User,
+        items: &[Media],
+    ) -> Result<HashSet<Uuid>> {
+        let Some(policy_filter) = user_policy_filter(user) else {
+            return Ok(HashSet::new());
+        };
+
+        // Titles are what a policy rates: playable items and the folders that
+        // group them (series, seasons, albums, artists). Containers stay
+        // visible (AGENTS.md), and a stream is judged by its title.
+        let is_title = |kind: &MediaKind| {
+            (kind.is_playable_leaf() || kind.is_folder())
+                && !kinds_are_container_only(std::slice::from_ref(kind))
+        };
+        // (item id, id of the title whose rating decides for it)
+        let titles: Vec<(Uuid, Uuid)> = items
+            .iter()
+            .filter_map(|m| match m.kind {
+                MediaKind::Stream => m
+                    .parent_id
+                    .map(|title| (m.id, title)),
+                _ if is_title(&m.kind) => Some((m.id, m.id)),
+                _ => None,
+            })
+            .collect();
+        if titles.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let visible: HashSet<Uuid> = Self::get_by_filter(
+            db,
+            &MediaFilter {
+                id: Some(
+                    titles
+                        .iter()
+                        .map(|(_, title)| *title)
+                        .collect(),
+                ),
+                ..policy_filter
+            },
+        )
+        .await?
+        .records
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+
+        Ok(titles
+            .into_iter()
+            .filter(|(_, title)| !visible.contains(title))
+            .map(|(item, _)| item)
+            .collect())
+    }
+
+    /// Whether `user`'s policy hides this item. See [`Media::hidden_by_policy`].
+    pub async fn is_hidden_by_policy(
+        &self,
+        db: &SqlitePool,
+        user: &super::User,
+    ) -> Result<bool> {
+        let hidden =
+            Self::hidden_by_policy(db, user, std::slice::from_ref(self)).await?;
+        Ok(!hidden.is_empty())
+    }
+
     pub async fn get_by_id(
         db: &SqlitePool,
         id: &Uuid,
@@ -3416,20 +4949,19 @@ impl Media {
             })
             .flatten();
 
-        // When sorting by a single-period popularity metric, pre-compute scores via a
-        // LEFT JOIN on a derived table so SQLite materialises popularity_agg once and
-        // joins with a hash-join rather than executing 2 correlated subqueries per
-        // qualifying row in ORDER BY. PopularityAllTime spans 3 periods and stays with
-        // the correlated-subquery path.
-        let pop_period: Option<&'static str> = filter
+        // When sorting by a RemuxDB metric, scan its dedicated descending index and
+        // probe the already-filtered media rows by primary key. This avoids sorting
+        // the complete filtered set before LIMIT can stop the scan.
+        let pop_column: Option<&'static str> = filter
             .sort_by
             .iter()
             .find_map(|s| match s {
-                api::ItemSortBy::TrendingWeek => Some("trend_week"),
-                api::ItemSortBy::TrendingMonth => Some("trend_month"),
-                api::ItemSortBy::PopularityDay => Some("daily"),
-                api::ItemSortBy::PopularityWeek => Some("weekly"),
-                api::ItemSortBy::PopularityMonth => Some("monthly"),
+                api::ItemSortBy::PopularityAllTime => Some("popularity_all_time"),
+                api::ItemSortBy::TrendingWeek => Some("trending_weekly"),
+                api::ItemSortBy::TrendingMonth => Some("trending_monthly"),
+                api::ItemSortBy::PopularityDay => Some("popularity_daily"),
+                api::ItemSortBy::PopularityWeek => Some("popularity_weekly"),
+                api::ItemSortBy::PopularityMonth => Some("popularity_monthly"),
                 _ => None,
             });
         let mut pop_joined = false;
@@ -3659,24 +5191,6 @@ impl Media {
                 None
             };
 
-        // series_excluded: no series possible → use NOT IN bloom filter for unplayed
-        // series_only:     only series → emit episode EXISTS directly (no CASE wrapper)
-        // else (mixed):    OR-split so non-series still get the bloom filter
-        let series_excluded = filter
-            .kind
-            .as_ref()
-            .map(|k| !k.is_empty() && !k.contains(&MediaKind::Series))
-            .unwrap_or(false);
-        let series_only = filter
-            .kind
-            .as_ref()
-            .map(|k| {
-                !k.is_empty()
-                    && k.iter()
-                        .all(|k| matches!(k, MediaKind::Series))
-            })
-            .unwrap_or(false);
-
         for qb in [&mut count_qb, &mut records_qb] {
             if is_genre_scope_query {
                 // Filter genres by their media_relations to items within the parent scope.
@@ -3760,6 +5274,19 @@ impl Media {
                     qb.push_in("kind", &kind);
                 }
             }
+            // Like Jellyfin's extras, a trailer is nobody's child and no
+            // library item: it is only listed as its owner's local trailer.
+            // Asked for by id it is found, so a client can open and play it.
+            if filter
+                .kind
+                .as_ref()
+                .is_none_or(|kinds| kinds.is_empty())
+                && filter
+                    .id
+                    .is_none()
+            {
+                qb.push(" AND kind != 'trailer'");
+            }
             if let Some(kinds) = &filter.album_kinds {
                 if !kinds.is_empty() {
                     // Only the requested release kinds; albums without a stored
@@ -3814,17 +5341,29 @@ impl Media {
             }
 
             if let Some(user_state_filter) = &filter.user_state {
-                // favorite — always uses EXISTS
-                if let Some(favorite) = &user_state_filter.favorite {
-                    qb.push(" AND EXISTS (SELECT 1 FROM user_media_state ums WHERE ums.media_id = media.id");
-                    if let Some(user_id) = &user_state_filter.user_id {
-                        qb.push(" AND ums.user_id = ")
-                            .push_bind(user_id);
-                    }
-                    qb.push(" AND ums.favorite = ")
-                        .push_bind(favorite)
-                        .push(")");
-                }
+                push_user_flag_filter(
+                    qb,
+                    user_state_filter.user_id,
+                    "watchlist",
+                    user_state_filter.watchlist,
+                );
+                push_user_flag_filter(
+                    qb,
+                    user_state_filter.user_id,
+                    "ignored",
+                    user_state_filter.ignored,
+                );
+                push_user_flag_filter(
+                    qb,
+                    user_state_filter.user_id,
+                    "favorite",
+                    user_state_filter.favorite,
+                );
+                push_user_liked_filter(
+                    qb,
+                    user_state_filter.user_id,
+                    user_state_filter.liked,
+                );
 
                 // played=true — EXISTS with play_count > 0
                 if user_state_filter.played == Some(true) {
@@ -3897,29 +5436,93 @@ impl Media {
             if let Some(s) = &filter.name_starts_with {
                 // LIKE is case-insensitive for ASCII in SQLite; no UPPER() needed.
                 // A COLLATE NOCASE index on title can satisfy this as a prefix scan.
-                qb.push(" AND title LIKE ")
+                qb.push(format!(" AND {title_sql} LIKE "))
                     .push_bind(format!("{}%", s));
             }
 
             if let Some(s) = &filter.name_starts_with_or_greater {
-                qb.push(" AND title >= ")
+                qb.push(format!(" AND {title_sql} >= "))
                     .push_bind(s.clone())
                     .push(" COLLATE NOCASE");
             }
 
             if let Some(s) = &filter.name_less_than {
-                qb.push(" AND title < ")
+                qb.push(format!(" AND {title_sql} < "))
                     .push_bind(s.clone())
                     .push(" COLLATE NOCASE");
             }
 
             if let Some(s) = &filter.title_contains {
-                qb.push(" AND title LIKE ")
-                    .push_bind(format!("%{}%", s));
+                let pattern = format!("%{}%", s);
+                match &filter.metadata_language {
+                    None => {
+                        qb.push(" AND title LIKE ")
+                            .push_bind(pattern);
+                    }
+                    Some(lang) => {
+                        // Match the reader's language and the server-language title.
+                        qb.push(" AND (title LIKE ")
+                            .push_bind(pattern.clone())
+                            .push(
+                                " OR media.id IN (SELECT media_id FROM media_translations \
+                                 WHERE language IN (",
+                            )
+                            .push(super::language_list_sql(lang))
+                            .push(")");
+                        if let Some(kind) = &filter.kind {
+                            qb.push_in("kind", kind);
+                        }
+                        qb.push(" AND title LIKE ")
+                            .push_bind(pattern)
+                            .push("))");
+                    }
+                }
+            }
+
+            if let Some(ids) = &filter.any_provider_ids {
+                if ids.is_empty() {
+                    qb.push(" AND 0");
+                } else {
+                    qb.push(" AND (");
+                    let mut first = true;
+                    for tmdb in &ids.tmdb {
+                        if !first {
+                            qb.push(" OR ");
+                        }
+                        first = false;
+                        qb.push(
+                            "CAST(json_extract(external_ids, '$.tmdb') AS TEXT) = ",
+                        )
+                        .push_bind(tmdb.to_string());
+                    }
+                    for imdb in &ids.imdb {
+                        if !first {
+                            qb.push(" OR ");
+                        }
+                        first = false;
+                        qb.push("json_extract(external_ids, '$.imdb') = ")
+                            .push_bind(imdb);
+                    }
+                    for tvdb in &ids.tvdb {
+                        if !first {
+                            qb.push(" OR ");
+                        }
+                        first = false;
+                        qb.push(
+                            "CAST(json_extract(external_ids, '$.tvdb') AS TEXT) = ",
+                        )
+                        .push_bind(tvdb.to_string());
+                    }
+                    qb.push(")");
+                }
             }
 
             if let Some(idx) = &filter.index_number {
                 qb.push(" AND idx = ")
+                    .push_bind(idx);
+            }
+            if let Some(idx) = &filter.parent_index_number {
+                qb.push(" AND parent_idx = ")
                     .push_bind(idx);
             }
 
@@ -3974,14 +5577,7 @@ impl Media {
 
             // GetItemsQuery.tags: item must have ANY of these tags
             if let Some(tags) = &filter.tags {
-                if !tags.is_empty() {
-                    qb.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
-                    let mut sep = qb.separated(", ");
-                    for t in tags {
-                        sep.push_bind(t);
-                    }
-                    qb.push("))");
-                }
+                push_has_any_tag(qb, tags, false);
             }
 
             // User policy blocked_tags: hide if item has ANY blocked tag
@@ -4024,22 +5620,25 @@ impl Media {
             }
 
             if let Some(parent_enabled) = &filter.parent_enabled {
-                qb.push(" AND parent_id IN (SELECT id FROM media WHERE kind = 'tv_channel' AND enabled = ")
+                // A channel has no parent; only guide programs need their
+                // parent channel's enabled state checked.
+                qb.push(" AND (kind != 'tv_program' OR parent_id IN (SELECT id FROM media WHERE kind = 'tv_channel' AND enabled = ")
                     .push_bind(*parent_enabled)
-                    .push(")");
+                    .push("))");
             }
 
             if let Some(has_aired) = filter.has_aired {
                 if has_aired {
                     qb.push(" AND live_end < datetime('now')");
                 } else {
-                    qb.push(" AND live_end >= datetime('now')");
+                    qb.push(" AND (live_end IS NULL OR live_end >= datetime('now'))");
                 }
             }
 
             if let Some(min_end) = &filter.min_end_date {
-                qb.push(" AND live_end >= ")
-                    .push_bind(min_end);
+                qb.push(" AND (live_end IS NULL OR live_end >= ")
+                    .push_bind(min_end)
+                    .push(")");
             }
 
             if let Some(max_start) = &filter.max_start_date {
@@ -4122,25 +5721,25 @@ impl Media {
         }
 
         // Close the filtered CTE and build the UNION ALL structure.
-        // Arm 1 joins popularity_agg → filtered driving from idx_pop_agg_covering,
-        // producing scored items in avg-DESC order without a sort step.
+        // Arm 1 joins media_metrics → filtered driving from the selected metric
+        // index, producing scored items in descending order without a sort step.
         // Arm 2 streams unscored items after arm 1 is exhausted.
         if pop_joined {
-            let period = pop_period.unwrap();
-            // CROSS JOIN forces popularity_agg as the outer loop (SQLite docs:
+            let column = pop_column.unwrap();
+            // CROSS JOIN forces media_metrics as the outer loop (SQLite docs:
             // "CROSS JOIN prevents the optimizer from rearranging table order").
-            // This guarantees SQLite walks idx_pop_agg_covering in avg-DESC order
+            // This guarantees SQLite walks the selected metric index in DESC order
             // and probes the filtered CTE by PK, producing scored items in score
             // order without a sort step.
             records_qb.push(format!(
                 ") SELECT m.* FROM (\
-                 SELECT f.* FROM popularity_agg pop CROSS JOIN filtered f \
-                 WHERE f.id = pop.media_id AND pop.period = '{period}' AND pop.latest = 1 \
+                 SELECT f.* FROM media_metrics pop CROSS JOIN filtered f \
+                 WHERE f.id = pop.media_id AND pop.{column} IS NOT NULL \
                  UNION ALL \
                  SELECT f.* FROM filtered f \
                  WHERE NOT EXISTS (\
-                     SELECT 1 FROM popularity_agg p \
-                     WHERE p.media_id = f.id AND p.period = '{period}' AND p.latest = 1\
+                     SELECT 1 FROM media_metrics p \
+                     WHERE p.media_id = f.id AND p.{column} IS NOT NULL\
                  )\
                 ) m"
             ));
@@ -4176,7 +5775,7 @@ impl Media {
                         .map(|u| format!("X'{}'", u.simple()));
                     let col = match sort {
                         api::ItemSortBy::SortName | api::ItemSortBy::Name => {
-                            format!("title COLLATE NOCASE {}", dir)
+                            format!("{title_sql} COLLATE NOCASE {}", dir)
                         }
                         api::ItemSortBy::DateCreated => {
                             // NOTE: the `id` tiebreaker is appended once after
@@ -4187,8 +5786,21 @@ impl Media {
                             // SortName). See the tiebreaker block after the join.
                             format!("datetime(created_at) {dir}")
                         }
-                        api::ItemSortBy::PremiereDate
-                        | api::ItemSortBy::ProductionYear => {
+                        api::ItemSortBy::PremiereDate => {
+                            // Upcoming queries filter on released_at and have no
+                            // digital-release fallback. Keeping the same column
+                            // in ORDER BY lets the (kind, released_at) index serve
+                            // both the range and ordering without a temp sort.
+                            if filter.released_after.is_some() {
+                                format!("released_at {}", dir)
+                            } else {
+                                format!(
+                                    "COALESCE(released_at, digital_released_at) {}",
+                                    dir
+                                )
+                            }
+                        }
+                        api::ItemSortBy::ProductionYear => {
                             format!(
                                 "COALESCE(released_at, digital_released_at) {}",
                                 dir
@@ -4196,6 +5808,9 @@ impl Media {
                         }
                         api::ItemSortBy::DigitalReleaseDate => {
                             format!("COALESCE(digital_released_at, released_at) {}", dir)
+                        }
+                        api::ItemSortBy::StartDate => {
+                            format!("live_start {}", dir)
                         }
                         api::ItemSortBy::CommunityRating => {
                             format!("COALESCE(rating_audience, rating_critic) {}", dir)
@@ -4216,10 +5831,10 @@ impl Media {
                             // albums, own title for artist rows.
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'album' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -4228,10 +5843,10 @@ impl Media {
                             // albums, grandparent for tracks).
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'album' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -4239,8 +5854,8 @@ impl Media {
                             // Album title: parent row for tracks, own title for albums.
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -4249,10 +5864,10 @@ impl Media {
                             // for seasons, own title for everything else.
                             format!(
                                 "CASE WHEN kind = 'episode' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'season' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -4278,9 +5893,12 @@ impl Media {
                         api::ItemSortBy::DatePlayed => {
                             if filter.user_id.is_some() {
                                 // dp alias from the UMS-driven records_qb above.
-                                format!("dp.last_played_at {}", dir)
+                                // COALESCE with played_at: a synced/imported row may only
+                                // carry the older column, and a fully-watched item's own
+                                // completion time is still meaningful for ranking.
+                                format!("COALESCE(dp.last_played_at, dp.played_at) {}", dir)
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::PlayCount => {
@@ -4291,7 +5909,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsPlayed => {
@@ -4304,7 +5922,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsUnplayed => {
@@ -4317,7 +5935,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsFavoriteOrLiked => {
@@ -4328,15 +5946,26 @@ impl Media {
                                     dir
                                 )
                             } else {
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
+                            }
+                        }
+                        api::ItemSortBy::DateWatchlisted => {
+                            if let Some(uid) = &user_hex {
+                                format!(
+                                    "(SELECT ums.watchlisted_at FROM user_media_state ums \
+                                     WHERE ums.user_id = {uid} AND ums.media_id = media.id) {}",
+                                    dir
+                                )
+                            } else {
                                 format!("title COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::Random => "RANDOM()".to_string(),
                         api::ItemSortBy::ChannelOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, title COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::DisplayOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, title COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::SimilarityScore => {
                             similarity_profile.as_ref().map_or_else(
@@ -4369,81 +5998,85 @@ impl Media {
                                      AND mr.left_media_id IN ({in_clause})), 999999) ASC"
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {dir}")
+                                format!("{title_sql} COLLATE NOCASE {dir}")
                             }
                         }
                         api::ItemSortBy::PopularityAllTime => {
-                            // all-time → most recent yearly → most recent monthly → 0
-                            "COALESCE(\
-                               (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'all' AND pa.period_key = 'all'),\
-                               (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'yearly' ORDER BY pa.period_key DESC LIMIT 1),\
-                               (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'monthly' ORDER BY pa.period_key DESC LIMIT 1),\
-                               0) DESC"
+                            "COALESCE((SELECT popularity_all_time FROM media_metrics \
+                              WHERE media_id = media.id), 0) DESC"
                                 .to_string()
                         }
                         api::ItemSortBy::PopularityDay => {
                             if pop_joined {
-                                "pop.avg DESC NULLS LAST".to_string()
+                                format!("pop.{} DESC NULLS LAST", pop_column.unwrap())
                             } else {
-                                "COALESCE(\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'daily' AND pa.period_key = date('now')),\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'daily' ORDER BY pa.period_key DESC LIMIT 1),\
-                                   0) DESC"
+                                "COALESCE((SELECT popularity_daily FROM media_metrics \
+                                  WHERE media_id = media.id), 0) DESC"
                                     .to_string()
                             }
                         }
                         api::ItemSortBy::PopularityWeek => {
                             if pop_joined {
-                                "pop.avg DESC NULLS LAST".to_string()
+                                format!("pop.{} DESC NULLS LAST", pop_column.unwrap())
                             } else {
-                                "COALESCE(\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'weekly' AND pa.period_key = date('now', 'weekday 0', '-6 days')),\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'weekly' ORDER BY pa.period_key DESC LIMIT 1),\
-                                   0) DESC"
+                                "COALESCE((SELECT popularity_weekly FROM media_metrics \
+                                  WHERE media_id = media.id), 0) DESC"
                                     .to_string()
                             }
                         }
                         api::ItemSortBy::PopularityMonth => {
                             if pop_joined {
-                                "pop.avg DESC NULLS LAST".to_string()
+                                format!("pop.{} DESC NULLS LAST", pop_column.unwrap())
                             } else {
-                                "COALESCE(\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'monthly' AND pa.period_key = strftime('%Y-%m', 'now')),\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'monthly' ORDER BY pa.period_key DESC LIMIT 1),\
-                                   0) DESC"
+                                "COALESCE((SELECT popularity_monthly FROM media_metrics \
+                                  WHERE media_id = media.id), 0) DESC"
                                     .to_string()
                             }
                         }
                         api::ItemSortBy::TrendingWeek => {
                             if pop_joined {
-                                "pop.avg DESC NULLS LAST".to_string()
+                                format!("pop.{} DESC NULLS LAST", pop_column.unwrap())
                             } else {
-                                "COALESCE(\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'trend_week' AND pa.period_key = date('now')),\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'trend_week' ORDER BY pa.period_key DESC LIMIT 1),\
-                                   0) DESC"
+                                "COALESCE((SELECT trending_weekly FROM media_metrics \
+                                  WHERE media_id = media.id), 0) DESC"
                                     .to_string()
                             }
                         }
                         api::ItemSortBy::TrendingMonth => {
                             if pop_joined {
-                                "pop.avg DESC NULLS LAST".to_string()
+                                format!("pop.{} DESC NULLS LAST", pop_column.unwrap())
                             } else {
-                                "COALESCE(\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'trend_month' AND pa.period_key = date('now')),\
-                                   (SELECT pa.avg FROM popularity_agg pa WHERE pa.media_id = media.id AND pa.period = 'trend_month' ORDER BY pa.period_key DESC LIMIT 1),\
-                                   0) DESC"
+                                "COALESCE((SELECT trending_monthly FROM media_metrics \
+                                  WHERE media_id = media.id), 0) DESC"
                                     .to_string()
                             }
                         }
+                        api::ItemSortBy::Default => {
+                            // Manual collections keep their curated order in
+                            // media_relations.weight (`mr` is joined for them).
+                            if is_manual_collection {
+                                format!("mr.weight {}", dir)
+                            } else {
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
+                            }
+                        }
                         // Default fallback
-                        _ => format!("title COLLATE NOCASE {}", dir),
+                        _ => format!("{title_sql} COLLATE NOCASE {}", dir),
                     };
                     col
                 })
                 .collect();
+            if filter
+                .title_contains
+                .is_some()
+            {
+                order_clauses.insert(
+                    0,
+                    "CASE WHEN LOWER(kind) = 'person' THEN 1 ELSE 0 END".to_string(),
+                );
+            }
             // When pop_joined, ordering is handled inside the UNION ALL arms —
-            // arm 1 walks idx_pop_agg_covering in avg-DESC order, arm 2 follows.
+            // arm 1 walks the selected metric index in DESC order, arm 2 follows.
             // Pushing ORDER BY here would force a global sort over the whole result.
             if !pop_joined {
                 // Append a unique tiebreaker once, after every client-requested
@@ -4499,7 +6132,7 @@ impl Media {
             );
         } else if is_channel_query {
             records_qb.push(
-                " ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), title COLLATE NOCASE",
+                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), {title_sql} COLLATE NOCASE"),
             );
         }
 
@@ -4558,30 +6191,37 @@ impl Media {
                 .iter()
                 .map(|m| m.id)
                 .collect();
-            let mut tags_qb = sqlx::QueryBuilder::new(
-                "SELECT media_id, tag FROM media_tags WHERE media_id IN (",
-            );
-            let mut sep = tags_qb.separated(", ");
-            for id in &ids {
-                sep.push_bind(id);
-            }
-            tags_qb.push(") ORDER BY tag");
-            let tag_rows = tags_qb
-                .build()
-                .fetch_all(db)
-                .await?;
-            let mut tags_map: HashMap<Uuid, Vec<String>> = HashMap::new();
-            for row in tag_rows {
-                let media_id: Uuid = row.get(0);
-                let tag: String = row.get(1);
-                tags_map
-                    .entry(media_id)
-                    .or_default()
-                    .push(tag);
-            }
-            for media in &mut records {
-                if let Some(tags) = tags_map.remove(&media.id) {
-                    media.tags = tags;
+            if filter.include_tags != Some(false) {
+                let mut tag_rows = Vec::new();
+                for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+                    let mut tags_qb = sqlx::QueryBuilder::new(
+                        "SELECT media_id, tag FROM media_tags WHERE media_id IN (",
+                    );
+                    let mut sep = tags_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    tags_qb.push(") ORDER BY tag");
+                    tag_rows.extend(
+                        tags_qb
+                            .build()
+                            .fetch_all(db)
+                            .await?,
+                    );
+                }
+                let mut tags_map: HashMap<Uuid, Vec<String>> = HashMap::new();
+                for row in tag_rows {
+                    let media_id: Uuid = row.get(0);
+                    let tag: String = row.get(1);
+                    tags_map
+                        .entry(media_id)
+                        .or_default()
+                        .push(tag);
+                }
+                for media in &mut records {
+                    if let Some(tags) = tags_map.remove(&media.id) {
+                        media.tags = tags;
+                    }
                 }
             }
 
@@ -4613,27 +6253,42 @@ impl Media {
             vec![]
         };
         if !rel_ids.is_empty() {
-            let mut g_qb = sqlx::QueryBuilder::new(
-                // Drive from media_relations using the left_media_id index.
-                // Filtering g.kind in SQL caused the planner to drive from the
-                // media table (scanning all persons/genres) instead — very slow.
-                // We filter by kind in Rust after the fetch.
-                "SELECT mr.left_media_id, mr.relation_id, mr.right_media_id, mr.weight, \
-                 mr.role, mr.character, g.id, g.title, g.kind \
-                 FROM media_relations mr \
-                 JOIN media g ON g.id = mr.right_media_id \
-                 WHERE mr.left_media_id IN (",
-            );
-            let mut sep = g_qb.separated(", ");
-            for id in &rel_ids {
-                sep.push_bind(id);
+            let rel_rows: std::result::Result<Vec<_>, sqlx::Error> = async {
+                let mut rows = Vec::new();
+                for chunk in rel_ids.chunks(SQLITE_VAR_LIMIT) {
+                    let mut g_qb = sqlx::QueryBuilder::new(
+                        // Drive from media_relations using the left_media_id index.
+                        // Filtering g.kind in SQL caused the planner to drive from the
+                        // media table (scanning all persons/genres) instead — very slow.
+                        // We filter by kind in Rust after the fetch.
+                        "SELECT mr.left_media_id, mr.relation_id, mr.right_media_id, mr.weight, \
+                         mr.role, mr.character, g.id, g.title, g.kind \
+                         FROM media_relations mr \
+                         JOIN media g ON g.id = mr.right_media_id \
+                         WHERE mr.left_media_id IN (",
+                    );
+                    let mut sep = g_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    g_qb.push(")");
+                    if filter.include_people == Some(false) {
+                        g_qb.push(
+                            " AND (mr.role IS NULL OR mr.role NOT IN \
+                             ('actor', 'director', 'writer', 'producer', 'creator'))",
+                        );
+                    }
+                    g_qb.push(" ORDER BY mr.left_media_id, mr.weight");
+                    rows.extend(
+                        g_qb.build()
+                            .fetch_all(db)
+                            .await?,
+                    );
+                }
+                Ok(rows)
             }
-            g_qb.push(") ORDER BY mr.left_media_id, mr.weight");
-            match g_qb
-                .build()
-                .fetch_all(db)
-                .await
-            {
+            .await;
+            match rel_rows {
                 Ok(rows) => {
                     let mut rels_map: HashMap<Uuid, Vec<(MediaRelation, Media)>> =
                         HashMap::new();
@@ -4716,6 +6371,7 @@ impl Media {
             .policy_filter
             .as_ref();
 
+        let mut existence_only_ids: Vec<Uuid> = Vec::new();
         if effective_child_count && !records.is_empty() {
             let folder_ids: Vec<Uuid> = records
                 .iter()
@@ -4779,16 +6435,9 @@ impl Media {
                 .map(|m| m.id)
                 .collect();
             if !playlist_ids.is_empty() {
-                let mut pl_qb = sqlx::QueryBuilder::new(
-                    "SELECT left_media_id, COUNT(*) FROM media_relations WHERE role = 'playlist' AND left_media_id IN (",
-                );
-                let mut sep = pl_qb.separated(", ");
-                for id in &playlist_ids {
-                    sep.push_bind(id);
-                }
-                if let Some(pf) = child_policy_filter {
-                    pl_qb.push(
-                        ") AND right_media_id IN (SELECT id FROM media WHERE 1=1",
+                let pl_qb_rows = fetch_all_chunked(db, &playlist_ids, |chunk| {
+                    let mut pl_qb = sqlx::QueryBuilder::new(
+                        "SELECT left_media_id, COUNT(*) FROM media_relations WHERE role = 'playlist' AND left_media_id IN (",
                     );
                     apply_filter_rules(&mut pl_qb, pf);
                     pl_qb.push(")");
@@ -4844,24 +6493,7 @@ impl Media {
                     let kinds = m
                         .collection_media_kind
                         .as_ref()
-                        .map(|k| match k {
-                            CollectionMediaKind::Movie => vec![MediaKind::Movie],
-                            CollectionMediaKind::Series => vec![MediaKind::Series],
-                            CollectionMediaKind::Mixed => {
-                                vec![MediaKind::Movie, MediaKind::Series]
-                            }
-                            CollectionMediaKind::Music => {
-                                vec![
-                                    MediaKind::Track,
-                                    MediaKind::Album,
-                                    MediaKind::Artist,
-                                ]
-                            }
-                            CollectionMediaKind::Playlist => vec![MediaKind::Playlist],
-                            CollectionMediaKind::Collection => {
-                                vec![MediaKind::Collection]
-                            }
-                        });
+                        .map(CollectionMediaKind::media_kinds);
                     (
                         m.id,
                         kinds,
@@ -4871,6 +6503,16 @@ impl Media {
                 })
                 .collect();
 
+            // `include_child_count` off means the counts only feed
+            // `exclude_childless` (e.g. /userviews), so existence is enough and
+            // the number is not reported.
+            let existence_only = !filter.include_child_count;
+            if existence_only {
+                existence_only_ids = smart_coll_data
+                    .iter()
+                    .map(|(id, ..)| *id)
+                    .collect();
+            }
             if !smart_coll_data.is_empty() {
                 let mut qb = sqlx::QueryBuilder::new("");
                 for (n, (id, kinds, sf)) in smart_coll_data
@@ -4882,7 +6524,13 @@ impl Media {
                     }
                     qb.push("SELECT ");
                     qb.push_bind(*id);
-                    qb.push(", COUNT(*) FROM media WHERE 1=1");
+                    // Only deciding whether to hide an empty collection: stop at
+                    // the first member instead of counting them all.
+                    qb.push(if existence_only {
+                        ", EXISTS (SELECT 1 FROM media WHERE 1=1"
+                    } else {
+                        ", COUNT(*) FROM media WHERE 1=1"
+                    });
                     if let Some(ks) = kinds {
                         if !ks.is_empty() {
                             qb.push(" AND kind IN (");
@@ -4929,19 +6577,19 @@ impl Media {
                 .map(|m| m.id)
                 .collect();
             if !series_ids.is_empty() {
-                let mut ep_qb = sqlx::QueryBuilder::new(
-                    "SELECT grandparent_id, COUNT(*) as cnt FROM media WHERE kind = 'episode' AND grandparent_id IN (",
-                );
-                let mut sep = ep_qb.separated(", ");
-                for id in &series_ids {
-                    sep.push_bind(id);
-                }
-                ep_qb.push(") GROUP BY grandparent_id");
-                if let Ok(rows) = ep_qb
-                    .build()
-                    .fetch_all(db)
-                    .await
-                {
+                let ep_qb_rows = fetch_all_chunked(db, &series_ids, |chunk| {
+                    let mut ep_qb = sqlx::QueryBuilder::new(
+                        "SELECT grandparent_id, COUNT(*) as cnt FROM media WHERE kind = 'episode' AND grandparent_id IN (",
+                    );
+                    let mut sep = ep_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    ep_qb.push(") GROUP BY grandparent_id");
+                    ep_qb
+                })
+                .await;
+                if let Ok(rows) = ep_qb_rows {
                     let mut map: HashMap<Uuid, i64> = HashMap::new();
                     for row in rows {
                         map.insert(row.get(0), row.get(1));
@@ -4964,22 +6612,22 @@ impl Media {
                 .collect();
             if !person_ids.is_empty() {
                 // movie_count
-                let mut movie_qb = sqlx::QueryBuilder::new(
-                    "SELECT mr.right_media_id, COUNT(DISTINCT mr.left_media_id) \
+                let movie_qb_rows = fetch_all_chunked(db, &person_ids, |chunk| {
+                    let mut movie_qb = sqlx::QueryBuilder::new(
+                        "SELECT mr.right_media_id, COUNT(DISTINCT mr.left_media_id) \
                      FROM media_relations mr \
                      JOIN media m ON m.id = mr.left_media_id AND m.kind = 'movie' \
                      WHERE mr.right_media_id IN (",
-                );
-                let mut sep = movie_qb.separated(", ");
-                for id in &person_ids {
-                    sep.push_bind(id);
-                }
-                movie_qb.push(") GROUP BY mr.right_media_id");
-                if let Ok(rows) = movie_qb
-                    .build()
-                    .fetch_all(db)
-                    .await
-                {
+                    );
+                    let mut sep = movie_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    movie_qb.push(") GROUP BY mr.right_media_id");
+                    movie_qb
+                })
+                .await;
+                if let Ok(rows) = movie_qb_rows {
                     let mut map: HashMap<Uuid, i64> = HashMap::new();
                     for row in rows {
                         map.insert(row.get(0), row.get(1));
@@ -4994,22 +6642,22 @@ impl Media {
                 }
 
                 // series_count
-                let mut series_qb = sqlx::QueryBuilder::new(
-                    "SELECT mr.right_media_id, COUNT(DISTINCT mr.left_media_id) \
+                let series_qb_rows = fetch_all_chunked(db, &person_ids, |chunk| {
+                    let mut series_qb = sqlx::QueryBuilder::new(
+                        "SELECT mr.right_media_id, COUNT(DISTINCT mr.left_media_id) \
                      FROM media_relations mr \
                      JOIN media m ON m.id = mr.left_media_id AND m.kind = 'series' \
                      WHERE mr.right_media_id IN (",
-                );
-                let mut sep = series_qb.separated(", ");
-                for id in &person_ids {
-                    sep.push_bind(id);
-                }
-                series_qb.push(") GROUP BY mr.right_media_id");
-                if let Ok(rows) = series_qb
-                    .build()
-                    .fetch_all(db)
-                    .await
-                {
+                    );
+                    let mut sep = series_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    series_qb.push(") GROUP BY mr.right_media_id");
+                    series_qb
+                })
+                .await;
+                if let Ok(rows) = series_qb_rows {
                     let mut map: HashMap<Uuid, i64> = HashMap::new();
                     for row in rows {
                         map.insert(row.get(0), row.get(1));
@@ -5038,6 +6686,90 @@ impl Media {
                 }
             }
 
+            // For genres: count movies and series tagged with them
+            let genre_ids: Vec<Uuid> = records
+                .iter()
+                .filter(|m| m.kind == MediaKind::Genre)
+                .map(|m| m.id)
+                .collect();
+            if !genre_ids.is_empty() {
+                let movie_counts = count_related_items_by_kind(
+                    db,
+                    filter,
+                    is_manual_collection,
+                    use_recursive,
+                    "movie",
+                    &genre_ids,
+                )
+                .await;
+                let series_counts = count_related_items_by_kind(
+                    db,
+                    filter,
+                    is_manual_collection,
+                    use_recursive,
+                    "series",
+                    &genre_ids,
+                )
+                .await;
+                for media in &mut records {
+                    if media.kind == MediaKind::Genre {
+                        let movies = movie_counts
+                            .get(&media.id)
+                            .copied()
+                            .unwrap_or(0);
+                        let series = series_counts
+                            .get(&media.id)
+                            .copied()
+                            .unwrap_or(0);
+                        media.movie_count = Some(movies);
+                        media.series_count = Some(series);
+                        media.child_count = Some(movies + series);
+                    }
+                }
+            }
+
+            // For music genres: count tracks and albums tagged with them
+            let music_genre_ids: Vec<Uuid> = records
+                .iter()
+                .filter(|m| m.kind == MediaKind::MusicGenre)
+                .map(|m| m.id)
+                .collect();
+            if !music_genre_ids.is_empty() {
+                let song_counts = count_related_items_by_kind(
+                    db,
+                    filter,
+                    is_manual_collection,
+                    use_recursive,
+                    "track",
+                    &music_genre_ids,
+                )
+                .await;
+                let album_counts = count_related_items_by_kind(
+                    db,
+                    filter,
+                    is_manual_collection,
+                    use_recursive,
+                    "album",
+                    &music_genre_ids,
+                )
+                .await;
+                for media in &mut records {
+                    if media.kind == MediaKind::MusicGenre {
+                        let songs = song_counts
+                            .get(&media.id)
+                            .copied()
+                            .unwrap_or(0);
+                        let albums = album_counts
+                            .get(&media.id)
+                            .copied()
+                            .unwrap_or(0);
+                        media.song_count = Some(songs);
+                        media.album_count = Some(albums);
+                        media.child_count = Some(songs + albums);
+                    }
+                }
+            }
+
             // For artists: populate album_count and song_count
             let artist_ids: Vec<Uuid> = records
                 .iter()
@@ -5045,19 +6777,19 @@ impl Media {
                 .map(|m| m.id)
                 .collect();
             if !artist_ids.is_empty() {
-                let mut alb_qb = sqlx::QueryBuilder::new(
-                    "SELECT parent_id, COUNT(*) as cnt FROM media WHERE kind = 'album' AND parent_id IN (",
-                );
-                let mut sep = alb_qb.separated(", ");
-                for id in &artist_ids {
-                    sep.push_bind(id);
-                }
-                alb_qb.push(") GROUP BY parent_id");
-                if let Ok(rows) = alb_qb
-                    .build()
-                    .fetch_all(db)
-                    .await
-                {
+                let alb_qb_rows = fetch_all_chunked(db, &artist_ids, |chunk| {
+                    let mut alb_qb = sqlx::QueryBuilder::new(
+                        "SELECT parent_id, COUNT(*) as cnt FROM media WHERE kind = 'album' AND parent_id IN (",
+                    );
+                    let mut sep = alb_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    alb_qb.push(") GROUP BY parent_id");
+                    alb_qb
+                })
+                .await;
+                if let Ok(rows) = alb_qb_rows {
                     let mut map: HashMap<Uuid, i64> = HashMap::new();
                     for row in rows {
                         map.insert(row.get(0), row.get(1));
@@ -5071,19 +6803,19 @@ impl Media {
                     }
                 }
 
-                let mut song_qb = sqlx::QueryBuilder::new(
-                    "SELECT grandparent_id, COUNT(*) as cnt FROM media WHERE kind = 'track' AND grandparent_id IN (",
-                );
-                let mut sep = song_qb.separated(", ");
-                for id in &artist_ids {
-                    sep.push_bind(id);
-                }
-                song_qb.push(") GROUP BY grandparent_id");
-                if let Ok(rows) = song_qb
-                    .build()
-                    .fetch_all(db)
-                    .await
-                {
+                let song_qb_rows = fetch_all_chunked(db, &artist_ids, |chunk| {
+                    let mut song_qb = sqlx::QueryBuilder::new(
+                        "SELECT grandparent_id, COUNT(*) as cnt FROM media WHERE kind = 'track' AND grandparent_id IN (",
+                    );
+                    let mut sep = song_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    song_qb.push(") GROUP BY grandparent_id");
+                    song_qb
+                })
+                .await;
+                if let Ok(rows) = song_qb_rows {
                     let mut map: HashMap<Uuid, i64> = HashMap::new();
                     for row in rows {
                         map.insert(row.get(0), row.get(1));
@@ -5116,16 +6848,21 @@ impl Media {
                     .map(|m| m.id)
                     .collect();
 
-                let states = super::UserMediaState::get_by_filter(
-                    db,
-                    &super::UserMediaStateFilter {
-                        user_id: Some(user_id),
-                        media_id: Some(media_ids),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .records;
+                let mut states = Vec::with_capacity(media_ids.len());
+                for chunk in media_ids.chunks(SQLITE_VAR_LIMIT) {
+                    states.extend(
+                        super::UserMediaState::get_by_filter(
+                            db,
+                            &super::UserMediaStateFilter {
+                                user_id: Some(user_id),
+                                media_id: Some(chunk.to_vec()),
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .records,
+                    );
+                }
 
                 let states_map: HashMap<Uuid, super::UserMediaState> = states
                     .into_iter()
@@ -5138,65 +6875,50 @@ impl Media {
                     }
                 }
 
-                // Compute unplayed episode count for series/seasons
-                let grandparent_ids: Vec<Uuid> = records
+                // Episode counts for series (by grandparent) and seasons (by
+                // parent): total and unplayed by this user, released only.
+                let series_ids: Vec<Uuid> = records
                     .iter()
-                    .filter(|m| matches!(m.kind, MediaKind::Series | MediaKind::Season))
+                    .filter(|m| m.kind == MediaKind::Series)
                     .map(|m| m.id)
                     .collect();
-
-                if !grandparent_ids.is_empty() {
-                    // Count episodes per grandparent_id that have NOT been played by this user
-                    let mut qb = sqlx::QueryBuilder::new(
-                        "SELECT e.grandparent_id, COUNT(*) as cnt FROM media e \
-                         WHERE e.kind = 'episode' AND e.grandparent_id IN (",
-                    );
-                    let mut sep = qb.separated(", ");
-                    for id in &grandparent_ids {
-                        sep.push_bind(id);
+                let season_ids: Vec<Uuid> = records
+                    .iter()
+                    .filter(|m| m.kind == MediaKind::Season)
+                    .map(|m| m.id)
+                    .collect();
+                let mut counts: HashMap<Uuid, EpisodeCounts> = HashMap::new();
+                for (column, ids) in
+                    [("grandparent_id", &series_ids), ("parent_id", &season_ids)]
+                {
+                    if ids.is_empty() {
+                        continue;
                     }
-                    qb.push(
-                        ") AND NOT EXISTS (\
-                           SELECT 1 FROM user_media_state ums \
-                           WHERE ums.media_id = e.id \
-                           AND ums.user_id = ",
-                    );
-                    qb.push_bind(user_id);
-                    qb.push(" AND ums.play_count > 0)");
-                    if let Some(t) = filter.digital_released_before {
-                        push_release_date_filter(&mut qb, "e", t, true);
-                    }
-                    qb.push(" GROUP BY e.grandparent_id");
-
-                    match qb
-                        .build()
-                        .fetch_all(db)
-                        .await
+                    match episode_counts(
+                        db,
+                        column,
+                        ids,
+                        user_id,
+                        filter.digital_released_before,
+                    )
+                    .await
                     {
-                        Ok(rows) => {
-                            let mut unplayed_map: HashMap<Uuid, i64> = HashMap::new();
-                            for row in rows {
-                                let sid: Uuid = row.get(0);
-                                let cnt: i64 = row.get(1);
-                                unplayed_map.insert(sid, cnt);
-                            }
-                            for media in &mut records {
-                                if matches!(
-                                    media.kind,
-                                    MediaKind::Series | MediaKind::Season
-                                ) {
-                                    media.unplayed_item_count = Some(
-                                        unplayed_map
-                                            .get(&media.id)
-                                            .copied()
-                                            .unwrap_or(0),
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("failed to load unplayed counts: {e}");
-                        }
+                        Ok(map) => counts.extend(map),
+                        Err(e) => warn!("failed to load unplayed counts: {e}"),
+                    }
+                }
+                for media in &mut records {
+                    if !matches!(media.kind, MediaKind::Series | MediaKind::Season) {
+                        continue;
+                    }
+                    let c = counts
+                        .get(&media.id)
+                        .copied()
+                        .unwrap_or_default();
+                    media.unplayed_item_count = Some(c.unplayed);
+                    media.played_percentage = c.played_percentage();
+                    if filter.include_recursive_item_count {
+                        media.recursive_item_count = Some(c.total);
                     }
                 }
             }
@@ -5204,23 +6926,22 @@ impl Media {
 
         // Drop empty containers when requested. child_count is already populated
         // for all container kinds (including smart/catalog) by the branches above.
-        // Structural "collection of collections" containers always show.
+        // A structural collection-of-collections is visible only when it has a
+        // non-empty descendant collection. Collections hidden by policy (see
+        // `collection_visibility_filters`) were already excluded in SQL above,
+        // so a group container whose only child is a hidden collection
+        // correctly evaluates as empty here too.
         let sql_total = count?;
 
         if filter.exclude_childless {
-            records.retain(|m| {
-                if !matches!(
-                    m.kind,
-                    MediaKind::Collection | MediaKind::Folder | MediaKind::Playlist
-                ) {
-                    return true;
-                }
-                if m.is_group_container() {
-                    return true;
-                }
-                m.child_count
-                    .map_or(true, |c| c > 0)
-            });
+            Box::pin(Self::drop_empty_group_containers(db, &mut records, filter))
+                .await?;
+        }
+        // Those were existence checks (0/1), not counts: don't report them.
+        for media in &mut records {
+            if existence_only_ids.contains(&media.id) {
+                media.child_count = None;
+            }
         }
 
         let total_count = if filter.exclude_childless {
@@ -5642,17 +7363,84 @@ impl Media {
         after_id: Option<Uuid>,
         total_count: bool,
     ) -> Result<(Vec<Self>, Option<u32>)> {
-        const WHERE: &str = r#"
+        // The missing-digital-date branch used to retry forever with no cutoff:
+        // TMDB's release_dates data often has no Digital/Physical/TV entry at
+        // all for a title (especially older ones), so `digital_released_at`
+        // can never be filled in no matter how many times it's refetched —
+        // that alone made up the vast majority of "refreshable" items in
+        // practice. Give it a week of retries (created_at < 7 days, in case
+        // the first fetch was incomplete/rate-limited or provider data
+        // catches up shortly after import), or keep trying indefinitely while
+        // the title itself is recent enough (released_at < 1 year) that a
+        // digital release is still plausible — otherwise stop selecting it.
+        // Movies only: TMDB never sets a digital date on a series row, so
+        // series rely on the status branch above instead.
+        //
+        // Backoff: the two "keep retrying" branches used to re-select the
+        // same items every night even though almost nothing changes (on a
+        // large library ~0.1% of nightly re-refreshes changed any core
+        // field). They now only run nightly while a change is plausible, and
+        // otherwise at most once per `REFRESH_BACKOFF_DAYS`.
+        //  - Series: nightly when added recently, when it has no episodes
+        //    yet, or when an episode aired / airs within
+        //    `EPISODE_WINDOW_DAYS` of today. The episode lookup is an index
+        //    range scan on (kind, released_at) plus (kind, grandparent_id).
+        //  - Movies: nightly while recently added or while the release date
+        //    is within `MOVIE_RELEASE_WINDOW_DAYS` of today; the older
+        //    "released within a year" tail is refreshed weekly.
+        // Never-refreshed items are always selected.
+        const REFRESH_BACKOFF_DAYS: u32 = 7;
+        const RECENTLY_ADDED_DAYS: u32 = 7;
+        const EPISODE_WINDOW_DAYS: u32 = 14;
+        const MOVIE_RELEASE_WINDOW_DAYS: u32 = 30;
+        let where_clause = format!(
+            r#"
         WHERE kind IN (?, ?)
           AND (
             refreshed_at IS NULL
-            OR (kind = 'series' AND (status IS NULL OR status != 'ended') AND datetime(created_at) < datetime('now', '-1 hour'))
-            OR (digital_released_at IS NULL AND datetime(created_at) < datetime('now', '-1 hour'))
-          )"#;
+            OR (
+              kind = 'series' AND (status IS NULL OR status != 'ended')
+              AND datetime(created_at) < datetime('now', '-1 hour')
+              AND (
+                datetime(refreshed_at) < datetime('now', '-{REFRESH_BACKOFF_DAYS} days')
+                OR datetime(created_at) >= datetime('now', '-{RECENTLY_ADDED_DAYS} days')
+                OR NOT EXISTS (
+                  SELECT 1 FROM media e
+                  WHERE e.kind = 'episode' AND e.grandparent_id = media.id
+                )
+                OR id IN (
+                  SELECT e.grandparent_id FROM media e
+                  WHERE e.kind = 'episode'
+                    AND e.released_at >= datetime('now', '-{EPISODE_WINDOW_DAYS} days')
+                    AND e.released_at <= datetime('now', '+{EPISODE_WINDOW_DAYS} days')
+                )
+              )
+            )
+            OR (
+              kind = 'movie'
+              AND digital_released_at IS NULL
+              AND datetime(created_at) < datetime('now', '-1 hour')
+              AND (
+                datetime(created_at) >= datetime('now', '-{RECENTLY_ADDED_DAYS} days')
+                OR (released_at IS NOT NULL AND datetime(released_at) >= datetime('now', '-365 days'))
+              )
+              AND (
+                datetime(refreshed_at) < datetime('now', '-{REFRESH_BACKOFF_DAYS} days')
+                OR datetime(created_at) >= datetime('now', '-{RECENTLY_ADDED_DAYS} days')
+                OR (
+                  released_at IS NOT NULL
+                  AND datetime(released_at) >= datetime('now', '-{MOVIE_RELEASE_WINDOW_DAYS} days')
+                  AND datetime(released_at) <= datetime('now', '+{MOVIE_RELEASE_WINDOW_DAYS} days')
+                )
+              )
+            )
+          )"#
+        );
+        let where_clause = where_clause.as_str();
 
         let total = if total_count {
             let row: (i64,) =
-                sqlx::query_as(&format!("SELECT COUNT(*) FROM media {WHERE}"))
+                sqlx::query_as(&format!("SELECT COUNT(*) FROM media {where_clause}"))
                     .bind(MediaKind::Movie)
                     .bind(MediaKind::Series)
                     .fetch_one(db)
@@ -5666,7 +7454,7 @@ impl Media {
         // processed items shift out of the ORDER BY position causing skips/re-reads.
         let rows = if let Some(cursor) = after_id {
             sqlx::query_as::<_, Self>(&format!(
-                "SELECT * FROM media {WHERE} AND id > ? ORDER BY id LIMIT ?"
+                "SELECT * FROM media {where_clause} AND id > ? ORDER BY id LIMIT ?"
             ))
             .bind(MediaKind::Movie)
             .bind(MediaKind::Series)
@@ -5676,7 +7464,7 @@ impl Media {
             .await?
         } else {
             sqlx::query_as::<_, Self>(&format!(
-                "SELECT * FROM media {WHERE} ORDER BY id LIMIT ?"
+                "SELECT * FROM media {where_clause} ORDER BY id LIMIT ?"
             ))
             .bind(MediaKind::Movie)
             .bind(MediaKind::Series)
@@ -5686,6 +7474,155 @@ impl Media {
         };
 
         Ok((rows, total))
+    }
+
+    /// Picks which titles `RefreshPopularityTask` fetches on this run.
+    ///
+    /// Fetching every title daily took ~40 minutes on a library of ~85k, but
+    /// ratings and popularity of old, dormant titles barely move day to day.
+    /// So the sync is tiered:
+    ///
+    /// * daily: released within [`POPULARITY_RECENT_RELEASE_DAYS`] (this also
+    ///   covers upcoming titles), series that have not ended, titles with an
+    ///   unreleased status, and titles we have no `media_metrics` row for yet.
+    /// * weekly: everything else, once its metrics are older than
+    ///   [`POPULARITY_MAX_AGE_DAYS`]. Oldest first, and capped per run at a
+    ///   seventh of the dormant titles so a first rollout (where every row has
+    ///   about the same age) spreads over a week instead of landing on one day.
+    ///
+    /// `media_metrics.synced_at` is our own clock (RemuxDB's `updated_at` is
+    /// the backend's). Titles RemuxDB does not know get a timestamp-only row
+    /// (see the sync task), otherwise they would count as never synced forever.
+    pub async fn popularity_sync_ids(
+        db: &SqlitePool,
+        now: NaiveDateTime,
+    ) -> Result<Vec<Uuid>> {
+        const TIMESTAMP: &str = "%Y-%m-%d %H:%M:%S";
+        let recent_since = now - Duration::days(POPULARITY_RECENT_RELEASE_DAYS);
+        let stale_before = now - Duration::days(POPULARITY_MAX_AGE_DAYS);
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH candidates AS ( \
+                 SELECT m.id AS id, mm.synced_at AS synced_at, \
+                        COALESCE( \
+                            mm.media_id IS NULL \
+                            OR m.released_at >= ?1 \
+                            OR m.status = 'unreleased' \
+                            OR (m.kind = 'series' AND (m.status IS NULL OR m.status != 'ended')), \
+                            0) AS daily \
+                 FROM media m LEFT JOIN media_metrics mm ON mm.media_id = m.id \
+                 WHERE m.kind IN (?3, ?4) \
+                   AND json_extract(m.external_ids, '$.imdb') IS NOT NULL \
+             ) \
+             SELECT id FROM candidates WHERE daily \
+             UNION ALL \
+             SELECT id FROM ( \
+                 SELECT id FROM candidates \
+                 WHERE NOT daily AND synced_at < ?2 \
+                 ORDER BY synced_at ASC, id \
+                 LIMIT (SELECT (COUNT(*) + 6) / 7 FROM candidates WHERE NOT daily) \
+             )",
+        )
+        .bind(recent_since)
+        .bind(stale_before.format(TIMESTAMP).to_string())
+        .bind(MediaKind::Movie)
+        .bind(MediaKind::Series)
+        .fetch_all(db)
+        .await?;
+        Ok(ids)
+    }
+
+    /// Minimal per-item projection for `RefreshPopularityTask`, which only
+    /// reads each item's IMDB id and writes back rating/popularity fields.
+    /// The general-purpose `get_by_filter` this used to run through
+    /// unconditionally hydrates full `Media` rows (every JSON blob column)
+    /// plus a batched images load and a batched tags load for every page —
+    /// none of which this task touches — which meant fully materializing
+    /// every movie/series in the library (tens of thousands of rows) just to
+    /// read two fields off each one. This selects only what's actually
+    /// needed: `title`/`kind` must still be carried because `Media::upsert`
+    /// overwrites them unconditionally (not `COALESCE`d) on conflict, and
+    /// `external_ratings` must be carried because it's replaced whole-column
+    /// (also not merged in SQL) — the caller's own merge logic depends on
+    /// starting from the real stored value, not an empty default.
+    /// `ids` come from [`Self::popularity_sync_ids`].
+    pub async fn list_for_popularity_sync(
+        db: &SqlitePool,
+        ids: &[Uuid],
+    ) -> Result<Vec<Self>> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: Uuid,
+            title: String,
+            kind: MediaKind,
+            #[sqlx(json)]
+            external_ids: ExternalIds,
+            #[sqlx(json(nullable))]
+            external_ratings: Option<ExternalRatings>,
+        }
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT id, title, kind, external_ids, external_ratings FROM media WHERE id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id);
+        }
+        qb.push(") ORDER BY id");
+        let rows: Vec<Row> = qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| Self {
+                id: r.id,
+                title: r.title,
+                kind: r.kind,
+                external_ids: r.external_ids,
+                external_ratings: r.external_ratings,
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    /// Writes only the rating columns the RemuxDB metrics sync owns, in one
+    /// transaction. The sync holds a minimal projection of each item, so a full
+    /// `upsert` would overwrite every other column with its default.
+    /// `rating_*` keep their stored value when the new one is `None`, like
+    /// `upsert`'s `COALESCE`.
+    pub async fn update_ratings(db: &SqlitePool, items: &[Self]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let _permit = DB_WRITE_SEMAPHORE
+            .acquire()
+            .await
+            .unwrap();
+        let mut tx = db
+            .begin()
+            .await?;
+        for item in items {
+            sqlx::query(
+                "UPDATE media SET \
+                 rating_audience = COALESCE(?, rating_audience), \
+                 rating_critic = COALESCE(?, rating_critic), \
+                 external_ratings = COALESCE(?, external_ratings) \
+                 WHERE id = ?",
+            )
+            .bind(item.rating_audience)
+            .bind(item.rating_critic)
+            .bind(sqlx::types::Json(&item.external_ratings))
+            .bind(item.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit()
+            .await?;
+        Ok(())
     }
 
     pub async fn get_by_jellyfin_filter(
@@ -5777,18 +7714,45 @@ impl Media {
             Vec::new()
         };
 
-        // Resolve genre names → IDs
+        let metadata_language = user
+            .and_then(|u| {
+                u.configuration
+                    .as_ref()
+            })
+            .and_then(|c| {
+                c.0.metadata_language_override(server_config.and_then(|s| {
+                    s.preferred_metadata_language
+                        .as_deref()
+                }))
+            });
+
+        // Resolve genre names → IDs. A translated reader also sends the
+        // genre names they were shown.
         let genre_ids_from_names: Option<Vec<Uuid>> =
             if let Some(names) = &filter.genres {
                 if names.is_empty() {
                     None
                 } else {
                     let mut qb = sqlx::QueryBuilder::new(
-                        "SELECT id FROM media WHERE kind = 'genre' AND title IN (",
+                        "SELECT id FROM media WHERE kind = 'genre' AND (title IN (",
                     );
                     let mut sep = qb.separated(", ");
                     for n in names {
                         sep.push_bind(n);
+                    }
+                    qb.push(")");
+                    if let Some(lang) = &metadata_language {
+                        qb.push(
+                            " OR id IN (SELECT media_id FROM media_translations \
+                             WHERE language IN (",
+                        );
+                        qb.push(super::language_list_sql(lang));
+                        qb.push(") AND title IN (");
+                        let mut sep = qb.separated(", ");
+                        for n in names {
+                            sep.push_bind(n);
+                        }
+                        qb.push(")");
                     }
                     qb.push(")");
                     let rows = qb
@@ -5907,32 +7871,38 @@ impl Media {
         let is_played = item_filters.contains(&api::ItemFilter::IsPlayed);
         let is_unplayed = item_filters.contains(&api::ItemFilter::IsUnplayed);
         let is_resumable = item_filters.contains(&api::ItemFilter::IsResumable);
-        let favorite = filter
-            .is_favorite
-            .or_else(|| {
-                item_filters
-                    .contains(&api::ItemFilter::IsFavorite)
-                    .then_some(true)
-            });
+        let favorite = filter.favorite();
+        let watchlist = filter.watchlist();
+        let ignored = filter.ignored();
+        let liked = filter.liked();
 
-        let user_state =
-            if favorite.is_some() || is_played || is_unplayed || is_resumable {
-                Some(super::UserMediaStateFilter {
-                    user_id: filter.user_id,
-                    favorite,
-                    played: if is_played {
-                        Some(true)
-                    } else if is_unplayed {
-                        Some(false)
-                    } else {
-                        None
-                    },
-                    resumable: if is_resumable { Some(true) } else { None },
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
+        let user_state = if favorite.is_some()
+            || watchlist.is_some()
+            || ignored.is_some()
+            || liked.is_some()
+            || is_played
+            || is_unplayed
+            || is_resumable
+        {
+            Some(super::UserMediaStateFilter {
+                user_id: filter.user_id,
+                favorite,
+                watchlist,
+                ignored,
+                played: if is_played {
+                    Some(true)
+                } else if is_unplayed {
+                    Some(false)
+                } else {
+                    None
+                },
+                resumable: if is_resumable { Some(true) } else { None },
+                liked,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
 
         let has_tv_channel = kinds.contains(&MediaKind::TvChannel);
         let has_playlist = kinds.contains(&MediaKind::Playlist);
@@ -5955,7 +7925,9 @@ impl Media {
                             | MediaKind::Episode
                     )
                 });
-        let digital_released_before = release_date_applies
+        // An upcoming collection exists to show unreleased items.
+        let lists_upcoming = smart_filter.is_some_and(|f| f.requires_upcoming());
+        let digital_released_before = (release_date_applies && !lists_upcoming)
             .then(|| server_config.and_then(|c| c.release_date_threshold()))
             .flatten();
 
@@ -6011,16 +7983,25 @@ impl Media {
                         .as_deref()
                         .map(|f| f.contains(&api::ItemFields::ChildCount))
                         .unwrap_or(false),
-                include_relations: filter
+                include_recursive_item_count: filter
                     .fields
                     .as_deref()
-                    .map(|f| {
-                        f.contains(&api::ItemFields::People)
-                            || f.contains(&api::ItemFields::Genres)
-                            || f.contains(&api::ItemFields::Studios)
-                            || f.contains(&api::ItemFields::ProductionLocations)
-                    })
-                    .unwrap_or(false),
+                    .is_some_and(|f| f.contains(&api::ItemFields::RecursiveItemCount)),
+                include_relations: api::fields_include_relations(
+                    filter
+                        .fields
+                        .as_deref(),
+                ),
+                include_people: Some(api::fields_include_people(
+                    filter
+                        .fields
+                        .as_deref(),
+                )),
+                include_tags: Some(api::fields_include_tags(
+                    filter
+                        .fields
+                        .as_deref(),
+                )),
                 total_count,
                 user_state,
                 genre_ids,
@@ -6046,6 +8027,7 @@ impl Media {
                     .search_term
                     .clone(),
                 index_number: filter.index_number,
+                parent_index_number: filter.parent_index_number,
                 has_trailer: filter.has_trailer,
                 tags: filter
                     .tags
@@ -6096,6 +8078,8 @@ impl Media {
                     && !filter
                         .include_childless
                         .unwrap_or(false),
+                any_provider_ids: filter.any_provider_ids(),
+                metadata_language,
                 ..Default::default()
             },
         )
@@ -6106,11 +8090,11 @@ impl Media {
 
     pub async fn into_base_item(
         self,
-        db: &sqlx::SqlitePool,
+        _db: &sqlx::SqlitePool,
     ) -> Result<api::BaseItemDto> {
         //  let provider_ids = ProviderIds::get_by_media_id(db, &self.id).await?;
 
-        let mut item = api::BaseItemDto {
+        let item = api::BaseItemDto {
             id: self.id,
             server_id: server_id(),
             type_: self
@@ -6125,10 +8109,9 @@ impl Media {
                     self.idx
                         .unwrap_or(0)
                 ),
-                MediaKind::Season => format!(
-                    "Season {}",
+                MediaKind::Season => crate::addons::season_title(
                     self.idx
-                        .unwrap_or(0)
+                        .unwrap_or(0),
                 ),
                 _ => self
                     .title
@@ -6527,6 +8510,31 @@ impl Media {
         }
     }
 
+    /// This item's `original_language`, else its series' for a Season/Episode.
+    pub async fn inherited_original_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Result<Option<String>> {
+        if self
+            .original_language
+            .is_some()
+            || !matches!(self.kind, MediaKind::Season | MediaKind::Episode)
+        {
+            return Ok(self
+                .original_language
+                .clone());
+        }
+        let Some(series_id) = self.grandparent_id else {
+            return Ok(None);
+        };
+        let language: Option<Option<String>> =
+            sqlx::query_scalar("SELECT original_language FROM media WHERE id = ?")
+                .bind(series_id)
+                .fetch_optional(db)
+                .await?;
+        Ok(language.flatten())
+    }
+
     /// Set only this item's played state — no propagation.
     async fn apply_played(
         &self,
@@ -6569,7 +8577,26 @@ impl Media {
         recursive: bool,
         release_threshold: Option<chrono::NaiveDateTime>,
     ) -> Result<super::UserMediaState> {
-        let now = Local::now().naive_local();
+        self.mark_played_at(
+            db,
+            user,
+            recursive,
+            release_threshold,
+            Utc::now().naive_utc(),
+        )
+        .await
+    }
+
+    /// [`Self::mark_played`] with the time it was played, for state that comes
+    /// from elsewhere (an import) rather than from a play happening now.
+    pub async fn mark_played_at(
+        &self,
+        db: &SqlitePool,
+        user: &super::User,
+        recursive: bool,
+        release_threshold: Option<chrono::NaiveDateTime>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<super::UserMediaState> {
         let state = self
             .apply_played(db, user, now)
             .await?;
@@ -6695,6 +8722,56 @@ impl Media {
         Ok(state)
     }
 
+    /// Sets or clears one of the user's remux-only marks on this item.
+    pub async fn set_user_flag(
+        &self,
+        db: &SqlitePool,
+        user: &super::User,
+        flag: super::UserFlag,
+        on: bool,
+    ) -> Result<super::UserMediaState> {
+        let mut state = super::UserMediaState::get_or_new(db, user, self).await?;
+        state.set_flag(flag, on, chrono::Utc::now().naive_utc());
+        state
+            .save(db)
+            .await?;
+        Ok(state)
+    }
+
+    /// When each addon last fetched streams for item `media_id`, as far as
+    /// this process knows (see [`STREAM_FETCHES`]).
+    pub fn stream_addons_refreshed(
+        media_id: Uuid,
+    ) -> Arc<HashMap<Uuid, NaiveDateTime>> {
+        STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records that `addons` fetched streams for item `media_id` at `at`.
+    /// Callers hold the item's stream lock, so the read-modify-write can't
+    /// lose another fetch.
+    pub fn record_stream_fetches(media_id: Uuid, addons: &[Uuid], at: NaiveDateTime) {
+        let mut fetches = (*Self::stream_addons_refreshed(media_id)).clone();
+        fetches.extend(
+            addons
+                .iter()
+                .map(|addon| (*addon, at)),
+        );
+        STREAM_FETCHES.insert(media_id, Arc::new(fetches));
+    }
+
+    /// Expires item `media_id`'s stream cache, for every addon, so the next
+    /// request fetches its streams again.
+    pub async fn invalidate_streams(db: &SqlitePool, media_id: Uuid) -> Result<()> {
+        sqlx::query("UPDATE media SET streams_refreshed_at = NULL WHERE id = ?")
+            .bind(media_id)
+            .execute(db)
+            .await?;
+        STREAM_FETCHES.invalidate(&media_id);
+        Ok(())
+    }
+
     pub async fn streams(&mut self, db: &sqlx::SqlitePool) -> Result<Vec<Media>> {
         if self
             .sources
@@ -6716,11 +8793,90 @@ impl Media {
                     .cmp(&b.idx)
             });
 
-            // Exclude Sources that predate the last refresh — they belong to a
-            // previous fetch and may have expired URLs. They stay in the DB so
-            // an ongoing playback session can still reach them by direct ID.
-            if let Some(refreshed) = self.streams_refreshed_at {
-                sources.retain(|s| s.updated_at >= refreshed);
+            // Serve an addon's rows only when the addon is in scope and they
+            // come from its latest fetch; older ones may have expired URLs.
+            // That fetch is the one in `STREAM_FETCHES`, which also covers a
+            // fetch that returned nothing, or else (after a restart) the
+            // addon's newest rows. Rows without an addon follow the item's
+            // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
+            // playback session can still reach them by direct ID.
+            let recorded = Self::stream_addons_refreshed(self.id);
+            let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
+            for s in &sources {
+                if let Some(addon) = s
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                {
+                    let at = newest
+                        .entry(addon)
+                        .or_insert(s.updated_at);
+                    *at = (*at).max(s.updated_at);
+                }
+            }
+            let latest_fetch = |addon: &Uuid| {
+                recorded
+                    .get(addon)
+                    .or_else(|| newest.get(addon))
+                    .copied()
+            };
+            let scope = self
+                .stream_scope
+                .as_deref();
+            sources.retain(|s| {
+                match s
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                {
+                    Some(addon) => {
+                        scope.is_none_or(|ids| ids.contains(&addon))
+                            && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
+                    }
+                    None => self
+                        .streams_refreshed_at
+                        .is_none_or(|r| s.updated_at >= r),
+                }
+            });
+            if let Some(ids) = scope {
+                // Addon rows in the user's addon priority, keeping the first
+                // copy of a stream two addons both returned, numbered in that
+                // order (each fetch numbers only its own rows).
+                let rank = |s: &Media| {
+                    s.stream_info
+                        .as_ref()
+                        .and_then(|si| si.addon_id)
+                        .map(|a| {
+                            ids.iter()
+                                .position(|id| *id == a)
+                        })
+                };
+                if sources
+                    .iter()
+                    .any(|s| rank(s).is_some())
+                {
+                    sources.sort_by_key(|s| {
+                        (
+                            rank(s)
+                                .flatten()
+                                .unwrap_or(usize::MAX),
+                            s.idx,
+                        )
+                    });
+                    let mut seen = HashSet::new();
+                    sources.retain(|s| {
+                        rank(s).is_none()
+                            || crate::addons::AddonService::stream_dedup_key(s)
+                                .is_none_or(|key| seen.insert(key))
+                    });
+                    for (idx, s) in sources
+                        .iter_mut()
+                        .filter(|s| rank(s).is_some())
+                        .enumerate()
+                    {
+                        s.idx = Some(idx as i64);
+                    }
+                }
             }
 
             self.sources = Some(sources);
@@ -7425,6 +9581,24 @@ impl TryFrom<sdks::stremio::Meta> for Media {
         //self.info_hash.is_some()
         // let imdb_id = meta.imdb_id.context("missing IMDB ID")?;
 
+        // None when the meta doesn't mention trailers at all, so another
+        // addon's are kept.
+        let trailers = (meta
+            .trailers
+            .is_some()
+            || meta
+                .trailer_streams
+                .is_some()
+            || meta
+                .links
+                .is_some())
+        .then(|| {
+            meta.trailers()
+                .into_iter()
+                .map(Trailer::from)
+                .collect::<Vec<_>>()
+        });
+
         let mut media_kind = MediaKind::try_from(
             meta.media_type
                 .clone(),
@@ -7523,13 +9697,25 @@ impl TryFrom<sdks::stremio::Meta> for Media {
             released_at: meta
                 .released
                 .map(|x| x.naive_utc()),
+            live_start: (media_kind == MediaKind::TvProgram)
+                .then(|| {
+                    meta.released
+                        .map(|x| x.naive_utc())
+                })
+                .flatten(),
+            program_kind: media_kind
+                .is_live_tv()
+                .then(|| stremio_program_kind(&meta))
+                .flatten(),
             digital_released_at,
             runtime: meta
                 .runtime
                 .map(|d| d.num_seconds()),
             // rating_critic: meta.rating_critic,
             rating_audience: meta.imdb_rating,
-            description: meta.description,
+            description: meta
+                .description
+                .and_then(|d| NonEmptyString::try_new(d).ok()),
             certification: meta
                 .certification
                 .clone(),
@@ -7574,24 +9760,6 @@ impl TryFrom<sdks::stremio::Meta> for Media {
         };
 
         let mut media = media;
-        {
-            let raw = super::MediaIdRaw {
-                kind: media
-                    .kind
-                    .clone(),
-                external_ids: media
-                    .external_ids
-                    .clone(),
-                season: None,
-                episode: None,
-            };
-            if raw
-                .canonical()
-                .is_some()
-            {
-                media.id = Uuid::from(&raw);
-            }
-        }
         if let Some(url) = meta
             .poster
             .or(meta.thumbnail)
@@ -7618,6 +9786,43 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
     let mut media: Media = meta
         .clone()
         .try_into()?;
+
+    // A dated `tv` listing is a scheduled, single-program virtual channel.
+    // Keep the channel playable in its catalog and add a guide program below
+    // it. Prefer the runtime when the addon supplies one; otherwise use a
+    // conservative 24-hour placeholder. Addons without `released` may put
+    // the start time in `releaseInfo`, or mark a listing `"LIVE"` (on air
+    // now); both get a 4-hour placeholder. Items absent from the next refresh
+    // are pruned.
+    if media.kind == MediaKind::TvChannel {
+        let schedule = match (meta.released, &meta.release_info) {
+            (Some(released), _) => {
+                Some((released.naive_utc(), chrono::Duration::hours(24)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::StartsAt(start))) => {
+                Some((start.naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::Live)) => {
+                Some((chrono::Utc::now().naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, _) => None,
+        };
+        if let Some((start, placeholder)) = schedule {
+            let mut program = media.clone();
+            program.id =
+                crate::common::stable_media_uuid(&MediaKind::TvProgram, &meta.id);
+            program.kind = MediaKind::TvProgram;
+            program.parent_id = Some(media.id);
+            program.live_start = Some(start);
+            let duration = media
+                .runtime
+                .filter(|seconds| *seconds > 0)
+                .map(chrono::Duration::seconds)
+                .unwrap_or(placeholder);
+            program.live_end = Some(start + duration);
+            return Ok(vec![media, program]);
+        }
+    }
 
     if imdb_id.is_none() {
         // Custom-ID path: no IMDB, derive UUIDs from the addon-specific id.
@@ -7651,6 +9856,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                     Vec<sdks::stremio::Episode>,
                 > = episodes
                     .iter()
+                    .filter(|ep| has_episode_number(ep))
                     .filter_map(|ep| {
                         ep.season
                             .map(|s| (s, ep.clone()))
@@ -7668,7 +9874,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                     );
                     let mut season = Media {
                         id: season_id,
-                        title: format!("Season {}", season_idx),
+                        title: crate::addons::season_title(season_idx),
                         kind: MediaKind::Season,
                         idx: Some(season_idx),
                         parent_id: Some(media.id),
@@ -7715,6 +9921,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                                 ep.id
                                     .clone(),
                             ),
+                            tvdb: ep.tvdb_id,
                             ..Default::default()
                         };
                         episode.parent_id = Some(season_id);
@@ -7734,7 +9941,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
         return Ok(media_instances);
     }
 
-    let imdb_id = imdb_id.unwrap();
+    let _imdb_id = imdb_id.unwrap();
 
     {
         let raw = super::MediaIdRaw {
@@ -7761,6 +9968,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
             let seasons: std::collections::BTreeMap<i64, Vec<sdks::stremio::Episode>> =
                 episodes
                     .iter()
+                    .filter(|ep| has_episode_number(ep))
                     .filter_map(|ep| {
                         ep.season
                             .map(|s| (s, ep.clone()))
@@ -7781,7 +9989,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                 );
                 let mut season = Media {
                     id: season_id,
-                    title: format!("Season {}", season_idx),
+                    title: crate::addons::season_title(season_idx),
                     kind: MediaKind::Season,
                     idx: Some(season_idx),
                     grandparent_id: Some(media.id),
@@ -7829,6 +10037,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                             ep.id
                                 .clone(),
                         ),
+                        tvdb: ep.tvdb_id,
                         ..Default::default()
                     };
                     episode.grandparent_id = Some(media.id);
@@ -7909,7 +10118,7 @@ pub fn stremio_meta_seasons(
 
         let mut season = Media {
             id: season_id,
-            title: format!("Season {}", season_idx),
+            title: crate::addons::season_title(season_idx),
             kind: MediaKind::Season,
             idx: Some(season_idx),
             parent_id: Some(series_id),
@@ -7948,10 +10157,15 @@ pub fn stremio_meta_season_episodes(
     };
 
     let mut out = Vec::new();
+    let mut unnumbered = 0usize;
     for ep in videos
         .iter()
         .filter(|e| e.season == Some(season_idx))
     {
+        if !has_episode_number(ep) {
+            unnumbered += 1;
+            continue;
+        }
         out.push(stremio_meta_episode(
             ep,
             series_id,
@@ -7960,7 +10174,25 @@ pub fn stremio_meta_season_episodes(
             series_external_ids,
         )?);
     }
+    if unnumbered > 0 {
+        debug!(
+            season_idx,
+            unnumbered, "skipped addon videos without an episode number"
+        );
+    }
     Ok(out)
+}
+
+/// Whether an addon video says which episode it is.
+///
+/// Stremio's `episode` is the only field we trust for numbering. Cinemeta
+/// serves some series as a bare IMDb listing with `number` but no `episode`,
+/// and its numbering there doesn't line up with our seasons. Such a video
+/// can't become an episode row: it has no index to store, and every one of
+/// them would derive the same id from episode 0.
+fn has_episode_number(ep: &crate::sdks::stremio::Episode) -> bool {
+    ep.episode
+        .is_some()
 }
 
 /// Build a single episode `Media` from one Stremio `videos[]` entry.
@@ -7997,6 +10229,11 @@ pub fn stremio_meta_episode(
                 ep.id
                     .clone(),
             ),
+            // The only id here that names the episode to anyone else. The
+            // stremio id is ours, and TMDB's season listing carries no
+            // `external_ids` per episode, so without this an episode reaches a
+            // provider identified by nothing at all.
+            tvdb: ep.tvdb_id,
             ..Default::default()
         };
         // UUID anchored to stable season UUID + episode index.
@@ -8016,6 +10253,15 @@ pub fn stremio_meta_episode(
     episode.digital_released_at = ep
         .released
         .map(|x| x.naive_utc());
+    episode.trailers = ep
+        .trailer_streams
+        .is_some()
+        .then(|| {
+            ep.trailers()
+                .into_iter()
+                .map(Trailer::from)
+                .collect()
+        });
 
     let rels = build_episode_relations_from_ep(&episode, ep);
     if !rels.is_empty() {
@@ -8094,13 +10340,601 @@ pub fn push_release_date_filter(
     }
 }
 
+/// The policy part of a filter for `user`: rating, tag and filter-rule limits,
+/// plus the user id the rules are evaluated for. `None` when the policy doesn't
+/// restrict content (no policy, or one that only hides collections).
+pub(crate) fn user_policy_filter(user: &super::User) -> Option<MediaFilter> {
+    let policy = user
+        .policy
+        .as_ref()
+        .map(|p| &p.0)
+        .filter(|p| p.restricts_content())?;
+    Some(MediaFilter {
+        user_id: Some(user.id),
+        policy_filter: policy
+            .filter_rules
+            .clone(),
+        max_parental_rating: policy.max_parental_rating,
+        blocked_tags: Some(
+            policy
+                .blocked_tags
+                .clone(),
+        )
+        .filter(|tags| !tags.is_empty()),
+        allowed_tags: Some(
+            policy
+                .allowed_tags
+                .clone(),
+        )
+        .filter(|tags| !tags.is_empty()),
+        ..Default::default()
+    })
+}
+
+/// Pushes the `AND ...` clauses for the policy fields of `filter` (rating, tags,
+/// smart policy rules) on a query over `media`. They are written against the
+/// table name `media`, so a query that aliases it wraps them in a subquery
+/// (see `get_similar_by_genres`). Callers must skip container-only queries.
+fn push_policy_conditions(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    filter: &MediaFilter,
+) {
+    // Channels are unrated by design: a rating limit leaves them alone.
+    if let Some(max_rating) = filter.max_parental_rating {
+        qb.push(" AND (media.kind = 'tv_channel' OR COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= ")
+            .push_bind(max_rating)
+            .push(")");
+    }
+
+    if let Some(blocked) = &filter.blocked_tags {
+        push_has_any_tag(qb, blocked, true);
+    }
+
+    if let Some(allowed) = &filter.allowed_tags {
+        push_has_any_tag(qb, allowed, false);
+    }
+
+    if let Some(ref f) = filter.policy_filter {
+        apply_policy_filter_rules(
+            qb,
+            f,
+            filter
+                .user_id
+                .as_ref(),
+            false,
+        );
+    }
+}
+
+/// Whether every kind is a container (collection, folder or playlist), i.e. the
+/// query lists containers rather than media items.
+fn kinds_are_container_only(kinds: &[MediaKind]) -> bool {
+    !kinds.is_empty()
+        && kinds
+            .iter()
+            .all(|k| {
+                matches!(
+                    k,
+                    MediaKind::Collection | MediaKind::Folder | MediaKind::Playlist
+                )
+            })
+}
+
+/// Pushes the `AND ...` clauses that restrict container rows to the ones a
+/// user's policy lets them see (`CollectionId` and `CollectionTag` allow and
+/// hide rules). Shared by the container listing and the smart collection child
+/// counts, so a count never includes a collection the listing hides.
+fn push_collection_visibility(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    policy: &remux_sdks::remux::CollectionFilter,
+) {
+    fn push_tag_subquery(
+        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+        tags: &BTreeSet<String>,
+    ) {
+        qb.push("media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN (");
+        let mut sep = qb.separated(", ");
+        for tag in tags {
+            sep.push_bind(tag.clone());
+        }
+        qb.push("))");
+    }
+
+    let v = collection_visibility_filters(policy);
+    if v.restricts_to_allowed() {
+        // A row is shown when its id or one of its tags is allowed.
+        qb.push(" AND (0");
+        if !v
+            .allow_ids
+            .is_empty()
+        {
+            qb.push(" OR media.id IN (");
+            let mut sep = qb.separated(", ");
+            for id in &v.allow_ids {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+        }
+        if !v
+            .allow_tags
+            .is_empty()
+        {
+            qb.push(" OR ");
+            push_tag_subquery(qb, &v.allow_tags);
+        }
+        qb.push(")");
+    }
+    if !v
+        .deny_ids
+        .is_empty()
+    {
+        qb.push(" AND media.id NOT IN (");
+        let mut sep = qb.separated(", ");
+        for id in &v.deny_ids {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+    }
+    if !v
+        .deny_tags
+        .is_empty()
+    {
+        qb.push(" AND NOT ");
+        push_tag_subquery(qb, &v.deny_tags);
+    }
+}
+
+/// The collection rows a user policy allows or hides, by id and by tag (tags
+/// lowercased, matched case-insensitively like the `Tag` rule).
+#[derive(Debug, Default)]
+struct CollectionVisibility {
+    deny_ids: HashSet<Uuid>,
+    deny_tags: BTreeSet<String>,
+    allow_ids: HashSet<Uuid>,
+    allow_tags: BTreeSet<String>,
+}
+
+impl CollectionVisibility {
+    /// Whether any allow rule exists, so only allowed rows are shown.
+    fn restricts_to_allowed(&self) -> bool {
+        !self
+            .allow_ids
+            .is_empty()
+            || !self
+                .allow_tags
+                .is_empty()
+    }
+}
+
+/// Collects `CollectionId` and `CollectionTag` rules from a policy filter into
+/// allow and hide sets, ignoring the filter's AND/OR group structure — this is
+/// a deliberate, narrow exception to "policy filters don't apply to container queries"
+/// (see AGENTS.md): it hides the *collection row itself* from browse views
+/// (userviews, boxset listings), never its member content, which stays
+/// visible everywhere else it would otherwise appear. Applied by
+/// `get_by_filter_inner` as a SQL `WHERE` condition (gated on `container_only`,
+/// the opposite of the general policy-filter gate) inside the `count_qb` /
+/// `records_qb` loop, so it composes correctly with LIMIT/OFFSET and
+/// `count_qb`'s total — a post-query Rust-side retain would silently produce
+/// short pages and an inaccurate total once a query is paginated.
+fn collection_visibility_filters(
+    pf: &remux_sdks::remux::CollectionFilter,
+) -> CollectionVisibility {
+    use remux_sdks::remux::{FilterRule, SetOp};
+
+    let mut v = CollectionVisibility::default();
+    for group in &pf.groups {
+        for rule in &group.rules {
+            match rule {
+                FilterRule::CollectionId { op, ids } => {
+                    if matches!(op, SetOp::IsNot | SetOp::NotIn) {
+                        v.deny_ids
+                            .extend(
+                                ids.iter()
+                                    .copied(),
+                            );
+                    } else {
+                        v.allow_ids
+                            .extend(
+                                ids.iter()
+                                    .copied(),
+                            );
+                    }
+                }
+                FilterRule::CollectionTag { op, values } => {
+                    let tags = values
+                        .iter()
+                        .map(|t| {
+                            t.trim()
+                                .to_lowercase()
+                        })
+                        .filter(|t| !t.is_empty());
+                    if matches!(op, SetOp::IsNot | SetOp::NotIn) {
+                        v.deny_tags
+                            .extend(tags);
+                    } else {
+                        v.allow_tags
+                            .extend(tags);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    v
+}
+
+/// Prepends the `WITH RECURSIVE subtree` CTE `push_genre_count_scope` needs
+/// for a recursive (folder/library) parent — must run first, since a CTE has
+/// to lead the statement. No-op otherwise.
+fn push_genre_count_recursive_prefix<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    filter: &'a MediaFilter,
+    use_recursive: bool,
+) {
+    if use_recursive {
+        if let Some(parent_id) = &filter.parent_id {
+            qb.push(
+                "WITH RECURSIVE subtree AS (SELECT id FROM media WHERE parent_id = ",
+            );
+            qb.push_bind(parent_id);
+            qb.push(
+                " UNION ALL SELECT med.id FROM media med \
+                 INNER JOIN subtree s ON med.parent_id = s.id) ",
+            );
+        }
+    }
+}
+
+/// Restricts a genre-related-content count query's counted item (aliased
+/// `m`) to the same parent (recursive subtree or manual-collection
+/// membership), smart-collection filter, and user policy that already
+/// determine which genres are returned in the first place (see
+/// `is_genre_scope_query` in `get_by_filter_inner`) — otherwise a genre
+/// scoped to one collection/library reports counts across the whole
+/// database. Call `push_genre_count_recursive_prefix` first when
+/// `use_recursive` is set.
+fn push_genre_count_scope<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    filter: &'a MediaFilter,
+    is_manual_collection: bool,
+    use_recursive: bool,
+) {
+    if use_recursive
+        && filter
+            .parent_id
+            .is_some()
+    {
+        qb.push(" AND m.id IN (SELECT id FROM subtree)");
+    } else if is_manual_collection {
+        if let Some(collection_id) = &filter.parent_id {
+            qb.push(
+                " AND m.id IN (SELECT right_media_id FROM media_relations \
+                 WHERE left_media_id = ",
+            );
+            qb.push_bind(collection_id);
+            qb.push(" AND role = 'collection')");
+        }
+    }
+    if let Some(rules) = &filter.filter_rules {
+        qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
+        apply_filter_rules(
+            qb,
+            rules,
+            filter
+                .user_id
+                .as_ref(),
+            false,
+        );
+        qb.push(")");
+    }
+    if let Some(pf) = &filter.policy_filter {
+        qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
+        apply_policy_filter_rules(
+            qb,
+            pf,
+            filter
+                .user_id
+                .as_ref(),
+            false,
+        );
+        qb.push(")");
+    }
+}
+
+/// Episodes under a series or season: all released ones and those the user
+/// has not played.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct EpisodeCounts {
+    total: i64,
+    unplayed: i64,
+}
+
+impl EpisodeCounts {
+    /// Jellyfin's folder `PlayedPercentage` (`Folder.FillUserDataDtoValues`
+    /// in 12.x): played / total * 100, set whenever there is at least one
+    /// episode (0 and 100 included).
+    fn played_percentage(self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.total - self.unplayed) as f64 / self.total as f64 * 100.0)
+    }
+}
+
+/// [`EpisodeCounts`] keyed by `column` (`grandparent_id` for series,
+/// `parent_id` for seasons).
+async fn episode_counts(
+    db: &SqlitePool,
+    column: &'static str,
+    ids: &[Uuid],
+    user_id: Uuid,
+    released_before: Option<NaiveDateTime>,
+) -> std::result::Result<HashMap<Uuid, EpisodeCounts>, sqlx::Error> {
+    let rows = fetch_all_chunked(db, ids, |chunk| {
+        let mut qb = sqlx::QueryBuilder::new("SELECT e.");
+        qb.push(column)
+            .push(
+                ", COUNT(*), SUM(NOT EXISTS (SELECT 1 FROM user_media_state ums \
+                 WHERE ums.media_id = e.id AND ums.user_id = ",
+            )
+            .push_bind(user_id)
+            .push(" AND ums.play_count > 0)) FROM media e WHERE e.kind = 'episode' AND e.")
+            .push(column)
+            .push(" IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        if let Some(t) = released_before {
+            push_release_date_filter(&mut qb, "e", t, true);
+        }
+        qb.push(" GROUP BY e.")
+            .push(column);
+        qb
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get(0),
+                EpisodeCounts {
+                    total: row.get(1),
+                    unplayed: row.get(2),
+                },
+            )
+        })
+        .collect())
+}
+
+/// Runs the query `build` makes for each `SQLITE_VAR_LIMIT`-sized chunk of
+/// `ids` and concatenates the rows, so a per-record lookup over a large
+/// unpaged result doesn't go past SQLite's bound-variable limit. Only for
+/// queries where each id's rows are independent of the other ids (e.g.
+/// `GROUP BY` the id column).
+async fn fetch_all_chunked<'a, F>(
+    db: &SqlitePool,
+    ids: &'a [Uuid],
+    build: F,
+) -> std::result::Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error>
+where
+    F: Fn(&'a [Uuid]) -> sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+{
+    let mut rows = Vec::new();
+    for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+        let mut qb = build(chunk);
+        rows.extend(
+            qb.build()
+                .fetch_all(db)
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
+/// Counts distinct `item_kind` content items related (via `media_relations`)
+/// to each id in `ids`, applying the same scope as `push_genre_count_scope`.
+/// Used to fill in `movie_count`/`series_count` (Genre) and
+/// `song_count`/`album_count` (MusicGenre) in `get_by_filter_inner`. An id
+/// with no matching relation simply isn't in the returned map — callers
+/// default that to 0.
+async fn count_related_items_by_kind(
+    db: &SqlitePool,
+    filter: &MediaFilter,
+    is_manual_collection: bool,
+    use_recursive: bool,
+    item_kind: &str,
+    ids: &[Uuid],
+) -> HashMap<Uuid, i64> {
+    let rows = fetch_all_chunked(db, ids, |chunk| {
+        let mut qb = sqlx::QueryBuilder::new("");
+        push_genre_count_recursive_prefix(&mut qb, filter, use_recursive);
+        qb.push(
+            "SELECT mr.right_media_id, COUNT(DISTINCT mr.left_media_id) \
+         FROM media_relations mr \
+         JOIN media m ON m.id = mr.left_media_id AND m.kind = ",
+        );
+        qb.push_bind(item_kind);
+        qb.push(" WHERE mr.right_media_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        push_genre_count_scope(&mut qb, filter, is_manual_collection, use_recursive);
+        qb.push(" GROUP BY mr.right_media_id");
+        qb
+    })
+    .await;
+
+    let mut map = HashMap::new();
+    if let Ok(rows) = rows {
+        for row in rows {
+            map.insert(row.get(0), row.get(1));
+        }
+    }
+    map
+}
+
+/// Keep only media the user has (`want = true`) or has not (`false`) marked
+/// with the `watchlist` or `ignored` flag.
+///
+/// Driven from the partial index on the flag, like the `genre_ids` filter: a
+/// user flags few items, so listing them first beats probing
+/// `user_media_state` once per media row.
+fn push_user_flag_filter<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    user_id: Option<Uuid>,
+    column: &'static str,
+    want: Option<bool>,
+) {
+    let Some(want) = want else {
+        return;
+    };
+    qb.push(if want {
+        " AND media.id IN ("
+    } else {
+        " AND media.id NOT IN ("
+    });
+    qb.push("SELECT ums.media_id FROM user_media_state ums WHERE ums.")
+        .push(column)
+        .push(" = 1");
+    if let Some(user_id) = user_id {
+        qb.push(" AND ums.user_id = ")
+            .push_bind(user_id);
+    }
+    qb.push(")");
+}
+
+/// Jellyfin's `IsLiked` filter (`Filters=Likes` / `Filters=Dislikes`): a like
+/// is a rating at or above `UserRating::LIKE_THRESHOLD`. Dislikes is the
+/// complement of the liked set, so unrated items count as not liked, exactly
+/// as Jellyfin's `!likedIds.Contains(e.Id)`.
+fn push_user_liked_filter<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    user_id: Option<Uuid>,
+    want: Option<bool>,
+) {
+    let Some(want) = want else {
+        return;
+    };
+    qb.push(if want {
+        " AND media.id IN ("
+    } else {
+        " AND media.id NOT IN ("
+    });
+    qb.push("SELECT ums.media_id FROM user_media_state ums WHERE ums.rating >= ")
+        .push_bind(super::UserRating::LIKE_THRESHOLD);
+    if let Some(user_id) = user_id {
+        qb.push(" AND ums.user_id = ")
+            .push_bind(user_id);
+    }
+    qb.push(")");
+}
+
+/// Keep only media linked (as the left side of a relation) to any of
+/// `right_ids`: a person's filmography, a studio's titles.
+///
+/// Driven from `idx_media_relations_right_left` like the `genre_ids` filter:
+/// a correlated EXISTS here makes SQLite walk every row of the requested
+/// kinds and probe the relation index per row.
+fn push_related_to_any<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    right_ids: &'a [Uuid],
+) {
+    if right_ids.is_empty() {
+        return;
+    }
+    qb.push(" AND media.id IN (SELECT mr.left_media_id FROM media_relations mr WHERE mr.right_media_id IN (");
+    let mut sep = qb.separated(", ");
+    for id in right_ids {
+        sep.push_bind(id);
+    }
+    qb.push("))");
+}
+
+/// Opens a SQL subquery selecting the channels whose IPTV group is in the
+/// list that follows (lowercased values, then `)`). A channel's group counts
+/// as one of its tags (the API returns it in `Tags`). The expression and the
+/// `kind` literal match the partial index `idx_media_channel_group`, so the
+/// subquery reads only the matching channels, once per statement, instead of
+/// parsing every channel's `external_ids` per row.
+const CHANNEL_GROUP_IDS_SQL: &str = "SELECT id FROM media WHERE kind = 'tv_channel' \
+     AND lower(json_extract(external_ids, '$.iptv_group')) IN (";
+
+/// Keep only media that has any of `tags` (or none of them when `negate`).
+/// Matching is case-insensitive like `media_tags.tag`, and a channel's IPTV
+/// group counts as a tag.
+fn push_has_any_tag(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>,
+    tags: &[String],
+    negate: bool,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    qb.push(if negate { " AND NOT (" } else { " AND (" });
+    qb.push("EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag IN (");
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push_bind(t.clone());
+    }
+    qb.push(")) OR media.id IN (")
+        .push(CHANNEL_GROUP_IDS_SQL);
+    let mut sep = qb.separated(", ");
+    for t in tags {
+        sep.push("lower(")
+            .push_bind_unseparated(t.clone())
+            .push_unseparated(")");
+    }
+    qb.push(")))");
+}
+
+/// played=true — non-correlated IN. Two branches unioned:
+///   1. Direct: episodes/movies/series marked played themselves.
+///   2. Rollup: series whose episodes have play_count > 0.
+/// Replaces a per-row EXISTS(UNION ALL) that was O(series × episodes).
+///
+/// The rollup is a CROSS JOIN so SQLite always starts from the user's play
+/// state and looks episodes up by id. The sampled stats `PRAGMA optimize`
+/// writes put `kind = 'episode'` at ~400 rows, and with a plain JOIN the
+/// planner then walks every episode in the library through
+/// idx_media_kind_grandparent instead.
+fn push_played_filter<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    user_id: Option<&'a Uuid>,
+) {
+    qb.push(
+        " AND media.id IN (\
+          SELECT ums.media_id \
+          FROM user_media_state ums \
+          WHERE ums.play_count > 0",
+    );
+    if let Some(user_id) = user_id {
+        qb.push(" AND ums.user_id = ")
+            .push_bind(user_id);
+    }
+    qb.push(
+        " UNION \
+          SELECT ep.grandparent_id \
+          FROM user_media_state ums \
+          CROSS JOIN media ep ON ep.id = ums.media_id AND ep.kind = 'episode' \
+          WHERE ums.play_count > 0",
+    );
+    if let Some(user_id) = user_id {
+        qb.push(" AND ums.user_id = ")
+            .push_bind(user_id);
+    }
+    qb.push(" AND ep.grandparent_id IS NOT NULL)");
+}
+
 /// Append WHERE clauses for a set of `FilterRule`s onto a query builder.
 ///
 /// Called once for both the count and records builders inside `get_by_filter`.
 ///
 /// # SQL strategy per field
 /// - `year` / `rating_*` / `certification` — direct column comparison
-/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`
+/// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`, or a channel's IPTV group
 /// - `genre` / `studio` / `country` / `person` — `media.id IN (SELECT left_media_id FROM media_relations JOIN media WHERE ...)`
 /// - `catalog` / `collection_member` — `media.id IN (SELECT right_media_id FROM media_relations WHERE ...)`
 /// - `has_trailer` — json_array_length check
@@ -8304,7 +11138,10 @@ fn filter_rule_to_sql(rule: &remux_sdks::remux::FilterRule) -> Option<(String, b
             };
             Some((sql, negated))
         }
-        R::Tag { op, values } => {
+        // `CollectionTag` matches a collection row by its own tags, the same
+        // query as `Tag`; in a user policy it hides collection rows instead,
+        // through `collection_visibility_filters`.
+        R::Tag { op, values } | R::CollectionTag { op, values } => {
             let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
             let sql = match op {
                 SetOp::Is | SetOp::IsNot => {
@@ -8313,13 +11150,13 @@ fn filter_rule_to_sql(rule: &remux_sdks::remux::FilterRule) -> Option<(String, b
                         .map(|s| s.as_str())
                         .unwrap_or(""));
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) = lower('{v}'))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE = lower('{v}')) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}lower('{v}'))))"
                     )
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
                     format!(
-                        "media.id IN (SELECT mt.media_id FROM media_tags mt WHERE lower(mt.tag) IN ({list}))"
+                        "(media.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag COLLATE NOCASE IN ({list})) OR media.id IN ({CHANNEL_GROUP_IDS_SQL}{list})))"
                     )
                 }
             };
@@ -8426,20 +11263,17 @@ fn filter_rule_to_sql(rule: &remux_sdks::remux::FilterRule) -> Option<(String, b
             let sql = "media.parent_id IS NOT NULL".to_string();
             Some((sql, !value))
         }
-        R::CollectionMember { op, collection_ids } if !collection_ids.is_empty() => {
-            let in_clause = collection_ids
-                .iter()
-                .map(|id| format!("X'{}'", id.simple()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "media.id IN (SELECT mr.right_media_id FROM media_relations mr \
-                 WHERE mr.role = 'collection' AND mr.left_media_id IN ({in_clause}))"
-            );
-            let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
-            Some((sql, negated))
-        }
+        // Disabled: only ever matches manual collections (media_relations has
+        // no rows for smart collections — their contents are computed from
+        // their own filter at query time, never materialized), so this
+        // silently filtered nothing for anyone using it on a smart collection.
+        // No-op regardless of content so any rule already saved in a user's
+        // policy stops being applied rather than half-working.
         R::CollectionMember { .. } => None,
+        // Matches a collection row by its own id: how a smart collection of
+        // collections picks its members. A user *policy* uses the same rule to
+        // hide collections, but never through here — see
+        // `apply_policy_filter_rules` and `collection_visibility_filters`.
         R::CollectionId { op, ids } if !ids.is_empty() => {
             let in_clause = ids
                 .iter()
@@ -8542,6 +11376,383 @@ pub(crate) fn build_genre_relations_from_names(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn find_episode_id_matches_by_series_season_and_episode_number() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = episode
+            .grandparent_id
+            .unwrap();
+
+        let found = super::Media::find_episode_id(&ctx.db, series, 1, 1)
+            .await
+            .unwrap();
+        let other = super::Media::find_episode_id(&ctx.db, series, 1, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(found, Some(episode.id));
+        assert_eq!(other, None);
+    }
+
+    #[tokio::test]
+    async fn batched_lookups_match_the_single_ones_in_order() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = episode
+            .grandparent_id
+            .unwrap();
+        let unknown = super::ExternalIds {
+            tmdb: Some(1),
+            ..Default::default()
+        };
+        let exts = [
+            movie
+                .external_ids
+                .clone(),
+            unknown,
+            movie
+                .external_ids
+                .clone(),
+        ];
+
+        let found = super::Media::find_many_by_external_ids(
+            &ctx.db,
+            &super::MediaKind::Movie,
+            &exts,
+        )
+        .await
+        .unwrap();
+        let mut single = Vec::new();
+        for ext in &exts {
+            single.push(
+                super::Media::find_by_external_ids(
+                    &ctx.db,
+                    &super::MediaKind::Movie,
+                    ext,
+                )
+                .await,
+            );
+        }
+        let episodes = super::Media::episode_ids_by_number(&ctx.db, &[series])
+            .await
+            .unwrap();
+
+        assert_eq!(found, vec![Some(movie.id), None, Some(movie.id)]);
+        assert_eq!(found, single);
+        assert_eq!(episodes.get(&(series, 1, 1)), Some(&episode.id));
+        assert_eq!(episodes.get(&(series, 1, 2)), None);
+    }
+
+    async fn query_plan(db: &sqlx::SqlitePool, sql: &str) -> String {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A tag lookup finds channels by IPTV group through the partial
+    /// expression index, both as a `Tag` rule and as a `Tags` filter or tag
+    /// policy, instead of parsing every channel's `external_ids`.
+    #[tokio::test]
+    async fn channel_group_tag_lookup_uses_its_index() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for op in [remux_sdks::remux::SetOp::Is, remux_sdks::remux::SetOp::In] {
+            let (rule, _) = super::filter_rule_to_sql(
+                &remux_sdks::remux::FilterRule::Tag {
+                    op,
+                    values: vec!["News".into()],
+                },
+                None,
+                false,
+            )
+            .unwrap();
+            let plan =
+                query_plan(db, &format!("SELECT id FROM media WHERE {rule}")).await;
+            assert!(plan.contains("idx_media_channel_group"), "{plan}");
+        }
+        let mut qb = sqlx::QueryBuilder::new("SELECT id FROM media WHERE 1=1");
+        super::push_has_any_tag(&mut qb, &["News".to_string()], false);
+        let plan = query_plan(
+            db,
+            &qb.sql()
+                .replace('?', "'News'"),
+        )
+        .await;
+        assert!(plan.contains("idx_media_channel_group"), "{plan}");
+    }
+
+    #[test]
+    fn renumbered_episodes_are_matched_by_an_unambiguous_external_id() {
+        use super::{ExternalIds, Media, renumbered_episodes};
+        use uuid::Uuid;
+        let ext = |tmdb: Option<i64>, tvdb: Option<i64>| ExternalIds {
+            tmdb,
+            tvdb,
+            ..Default::default()
+        };
+        let written = |id: u128, ext: ExternalIds| Media {
+            id: Uuid::from_u128(id),
+            external_ids: ext,
+            ..Default::default()
+        };
+        let written = vec![
+            // S2E1, TMDB's former S1E13.
+            written(1, ext(Some(13), Some(113))),
+            // Rewritten in place.
+            written(2, ext(Some(2), None)),
+            // Two episodes sharing a TVDB id.
+            written(3, ext(Some(30), Some(300))),
+            written(4, ext(Some(40), Some(300))),
+            written(5, ext(Some(50), None)),
+            written(
+                6,
+                ExternalIds {
+                    imdb: super::NonEmptyString::try_new("tt600".to_string()).ok(),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let stored = vec![
+            (Uuid::from_u128(10), ext(Some(13), Some(113))),
+            (Uuid::from_u128(2), ext(Some(2), None)),
+            // Missing from this refresh, but nowhere else either.
+            (Uuid::from_u128(11), ext(Some(99), None)),
+            // Only by the shared TVDB id.
+            (Uuid::from_u128(12), ext(None, Some(300))),
+            // Its ids point at two different episodes.
+            (Uuid::from_u128(13), ext(Some(30), Some(113))),
+            (Uuid::from_u128(14), ext(Some(50), None)),
+            // Only by IMDb id.
+            (
+                Uuid::from_u128(15),
+                ExternalIds {
+                    imdb: super::NonEmptyString::try_new("tt600".to_string()).ok(),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let moves: Vec<(u128, u128)> = renumbered_episodes(&stored, &written)
+            .into_iter()
+            .map(|(old, new)| {
+                (
+                    old.as_u128(),
+                    new.id
+                        .as_u128(),
+                )
+            })
+            .collect();
+        assert_eq!(moves, [(10, 1), (14, 5), (15, 6)]);
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_episode_is_removed_and_its_watch_state_moves_along() {
+        use super::{ExternalIds, Media, MediaKind};
+        use uuid::Uuid;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let series_ext = ExternalIds {
+            tmdb: Some(1),
+            ..Default::default()
+        };
+        let series = Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::Series,
+            title: "Series".into(),
+            external_ids: series_ext.clone(),
+            ..Default::default()
+        };
+        let season = |idx| Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::Season,
+            title: format!("Season {idx}"),
+            idx: Some(idx),
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            ..Default::default()
+        };
+        let (season1, season2) = (season(1), season(2));
+        let episode = |season: &Media, idx, tmdb| Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::Episode,
+            title: format!("Episode {idx}"),
+            idx: Some(idx),
+            parent_idx: season.idx,
+            parent_id: Some(season.id),
+            grandparent_id: Some(series.id),
+            external_ids: ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // TMDB moved S1E13 to S2E1; S1E12 is simply missing this time.
+        let old = episode(&season1, 13, 113);
+        let missing = episode(&season1, 12, 112);
+        let new = episode(&season2, 1, 113);
+        for mut media in [
+            series.clone(),
+            season1.clone(),
+            season2.clone(),
+            old.clone(),
+            missing.clone(),
+            new.clone(),
+        ] {
+            media
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let user = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, play_count) VALUES (?, ?, 1)",
+        )
+        .bind(user)
+        .bind(old.id)
+        .execute(db)
+        .await
+        .unwrap();
+        // Another user already has state on both: merged, not lost.
+        let both = Uuid::new_v4();
+        for (media_id, play_count, favorite) in [(old.id, 3, true), (new.id, 1, false)]
+        {
+            sqlx::query(
+                "INSERT INTO user_media_state (user_id, media_id, play_count, favorite) VALUES (?, ?, ?, ?)",
+            )
+            .bind(both)
+            .bind(media_id)
+            .bind(play_count)
+            .bind(favorite)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        // A person of the old episode.
+        let person = Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::Person,
+            title: "Person".into(),
+            ..Default::default()
+        };
+        person
+            .clone()
+            .save(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO media_relations (relation_id, left_media_id, right_media_id) VALUES (?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(old.id)
+        .bind(person.id)
+        .execute(db)
+        .await
+        .unwrap();
+        let playlist = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO media_relations (relation_id, left_media_id, right_media_id) VALUES (?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(playlist)
+        .bind(old.id)
+        .execute(db)
+        .await
+        .unwrap();
+
+        let removed = Media::remove_renumbered_episodes(
+            db,
+            series.id,
+            &series_ext,
+            &[new.clone()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(
+            Media::get_by_id(db, &old.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Media::get_by_id(db, &missing.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let (media_id, play_count, media_raw): (Uuid, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT media_id, play_count, media_raw FROM user_media_state WHERE user_id = ?",
+            )
+            .bind(user)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!((media_id, play_count), (new.id, 1));
+        assert_eq!(
+            media_raw,
+            new.identity_raw(Some(&series_ext))
+                .identity_key()
+        );
+        let entry: Uuid = sqlx::query_scalar(
+            "SELECT right_media_id FROM media_relations WHERE left_media_id = ?",
+        )
+        .bind(playlist)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(entry, new.id);
+        let merged: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+            "SELECT media_id, play_count, favorite FROM user_media_state WHERE user_id = ?",
+        )
+        .bind(both)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(merged, [(new.id, 3, true)]);
+        let old_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM media_relations WHERE left_media_id = ?",
+        )
+        .bind(old.id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(old_links, 0);
+    }
+
+    #[test]
+    fn episode_counts_played_percentage_matches_jellyfin_folders() {
+        let pct = |total, unplayed| {
+            super::EpisodeCounts { total, unplayed }.played_percentage()
+        };
+        assert_eq!(pct(0, 0), None);
+        assert_eq!(pct(4, 4), Some(0.0));
+        assert_eq!(pct(4, 3), Some(25.0));
+        assert_eq!(pct(4, 0), Some(100.0));
+    }
+
     use super::*;
 
     #[test]
@@ -8729,7 +11940,7 @@ mod tests {
     ) -> Media {
         Media {
             title: "Hello".to_string(),
-            description: description.map(String::from),
+            description: description.and_then(|d| NonEmptyString::try_new(d).ok()),
             external_ids: ExternalIds {
                 artist_name: artist_name.map(String::from),
                 album_title: album_title.map(String::from),
@@ -9012,6 +12223,184 @@ mod tests {
                 .external_ids
                 .custom_stremio_type,
             Some("anime".to_string())
+        );
+    }
+
+    #[test]
+    fn stremio_tv_channel_id_is_stable_across_catalog_refreshes() {
+        let json = r#"{
+            "id": "nuvio_sport_spk_admin-rally-tv",
+            "type": "tv",
+            "name": "Rally TV"
+        }"#;
+        let first: Media = serde_json::from_str::<sdks::stremio::Meta>(json)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let second: Media = serde_json::from_str::<sdks::stremio::Meta>(json)
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        assert_eq!(first.kind, MediaKind::TvChannel);
+        assert_eq!(first.id, second.id);
+        assert_eq!(
+            first.id,
+            crate::common::stable_media_uuid(
+                &MediaKind::TvChannel,
+                "nuvio_sport_spk_admin-rally-tv"
+            )
+        );
+    }
+
+    #[test]
+    fn non_standard_live_types_map_to_tv_channels() {
+        for t in ["sport", "Sports", "events", "live", "event"] {
+            let media_type: sdks::stremio::MediaType =
+                serde_json::from_value(serde_json::Value::String(t.into())).unwrap();
+            assert_eq!(
+                MediaKind::try_from(media_type.clone()).ok(),
+                Some(MediaKind::TvChannel),
+                "{t}"
+            );
+            assert_eq!(
+                crate::addons::recognized_manifest_media_kind(media_type)
+                    .map(|k| k.to_string()),
+                Some(MediaKind::TvChannel.to_string()),
+                "manifest {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn stremio_live_listing_program_kind_comes_from_type_or_genres() {
+        let kind = |json: &str| -> Option<ProgramKind> {
+            let meta: sdks::stremio::Meta = serde_json::from_str(json).unwrap();
+            Media::try_from(meta)
+                .unwrap()
+                .program_kind
+        };
+        assert_eq!(
+            kind(r#"{"id":"a","type":"sport","name":"A"}"#),
+            Some(ProgramKind::Sports)
+        );
+        assert_eq!(
+            kind(r#"{"id":"b","type":"tv","name":"B","genres":["Ukraine","News"]}"#),
+            Some(ProgramKind::News)
+        );
+        assert_eq!(kind(r#"{"id":"c","type":"tv","name":"C"}"#), None);
+    }
+
+    #[test]
+    fn dated_stremio_tv_listing_creates_a_channel_and_program() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "nuvio_sport_spk_arsenal-vs-chelsea",
+                "type": "tv",
+                "name": "Arsenal vs Chelsea",
+                "released": "2026-09-14T16:00:00.000Z",
+                "runtime": "90 min"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        assert_eq!(items.len(), 2);
+        let channel = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvChannel)
+            .unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+
+        assert_eq!(program.parent_id, Some(channel.id));
+        assert_eq!(
+            program.live_end,
+            Some(
+                program
+                    .live_start
+                    .unwrap()
+                    + chrono::Duration::minutes(90)
+            )
+        );
+    }
+
+    #[test]
+    fn live_stremio_listing_without_a_date_is_on_air_for_four_hours() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:au-fox-sports-506-hd",
+                "type": "sport",
+                "name": "AU : FOX SPORTS 506 HD",
+                "releaseInfo": "LIVE"
+            }"#,
+        )
+        .unwrap();
+
+        let before = chrono::Utc::now().naive_utc();
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let after = chrono::Utc::now().naive_utc();
+        let channel = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvChannel)
+            .unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+
+        assert_eq!(program.parent_id, Some(channel.id));
+        let start = program
+            .live_start
+            .unwrap();
+        assert!(before <= start && start <= after);
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn stremio_listing_with_a_start_time_in_release_info_is_scheduled() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "streamed:football-everton-liverpool-20786",
+                "type": "sport",
+                "name": "Everton vs Liverpool",
+                "releaseInfo": "29 Nov 2026 · 17:30 UTC"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 29)
+            .unwrap()
+            .and_hms_opt(17, 30, 0)
+            .unwrap();
+        assert_eq!(program.live_start, Some(start));
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn undated_stremio_listing_that_is_not_live_has_no_program() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:some-channel",
+                "type": "sport",
+                "name": "Some Channel",
+                "releaseInfo": "Coming soon"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|item| item.kind != MediaKind::TvProgram)
         );
     }
 
@@ -9410,6 +12799,633 @@ mod tests {
         );
     }
 
+    /// Two existing rows can each hold a *disjoint* external id for the same
+    /// real title (row A: imdb only, row B: tmdb only) — neither collides
+    /// with the other's unique index alone. Once a refreshed item arrives
+    /// carrying both ids and gets remapped onto row A (the ambiguous-match
+    /// winner), `merge_conflicting_duplicate` must find row B, reparent its
+    /// children onto row A, and delete it — rather than leaving both rows to
+    /// collide identically on every future refresh.
+    #[tokio::test]
+    async fn merge_conflicting_duplicate_reconciles_disjoint_id_rows() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let ext_a = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990101".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let id_a = Uuid::from(&MediaIdRaw {
+            kind: MediaKind::Series,
+            external_ids: ext_a.clone(),
+            season: None,
+            episode: None,
+        });
+        let ext_b = ExternalIds {
+            tmdb: Some(9990101),
+            ..Default::default()
+        };
+        let id_b = Uuid::from(&MediaIdRaw {
+            kind: MediaKind::Series,
+            external_ids: ext_b.clone(),
+            season: None,
+            episode: None,
+        });
+
+        let mut row_a = Media {
+            id: id_a,
+            title: "Row A".to_string(),
+            kind: MediaKind::Series,
+            external_ids: ext_a.clone(),
+            ..Default::default()
+        };
+        row_a
+            .save(db)
+            .await
+            .unwrap();
+        let mut row_b = Media {
+            id: id_b,
+            title: "Row B".to_string(),
+            kind: MediaKind::Series,
+            external_ids: ext_b.clone(),
+            ..Default::default()
+        };
+        row_b
+            .save(db)
+            .await
+            .unwrap();
+
+        // A season under row B, to verify it gets reparented onto the winner.
+        let season_id = get_uuid();
+        let mut season_b = Media {
+            id: season_id,
+            title: "Season 1".to_string(),
+            kind: MediaKind::Season,
+            parent_id: Some(id_b),
+            grandparent_id: Some(id_b),
+            idx: Some(1),
+            ..Default::default()
+        };
+        season_b
+            .save(db)
+            .await
+            .unwrap();
+
+        // The refreshed item carries both ids and was already remapped onto
+        // row A's id by the ambiguous-match winner-pick.
+        let merged_ext = ExternalIds {
+            imdb: ext_a.imdb,
+            tmdb: ext_b.tmdb,
+            ..Default::default()
+        };
+        let incoming = Media {
+            id: id_a,
+            title: "Row A".to_string(),
+            kind: MediaKind::Series,
+            external_ids: merged_ext,
+            ..Default::default()
+        };
+
+        let merged = Media::merge_conflicting_duplicate(db, &incoming).await;
+        assert!(
+            merged,
+            "expected the disjoint-id duplicate row to be found and merged"
+        );
+
+        assert!(
+            Media::get_by_id(db, &id_b)
+                .await
+                .unwrap()
+                .is_none(),
+            "loser row should be deleted"
+        );
+        assert!(
+            Media::get_by_id(db, &id_a)
+                .await
+                .unwrap()
+                .is_some(),
+            "winner row should remain"
+        );
+
+        let reparented = Media::get_by_id(db, &season_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reparented.parent_id,
+            Some(id_a),
+            "season should be reparented onto the winner"
+        );
+        assert_eq!(
+            reparented.grandparent_id,
+            Some(id_a),
+            "season's grandparent_id should be reparented onto the winner"
+        );
+    }
+
+    /// A missing `digital_released_at` used to make an item refreshable
+    /// forever: TMDB's release_dates data often has no Digital/Physical/TV
+    /// entry at all for a title (especially older ones), so the field could
+    /// never be filled in no matter how many times it was refetched.
+    /// `get_refreshable` must stop selecting such an item once it's had a
+    /// fair shot — a week of retries since it was added, or indefinitely
+    /// while the title itself is recent enough that a digital release is
+    /// still plausible — without ever fabricating a value for the field
+    /// itself.
+    #[tokio::test]
+    async fn get_refreshable_gives_up_on_old_items_with_no_digital_date() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+
+        let make_ids = |imdb: &str| {
+            let ext = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let id = uuid::Uuid::from(&MediaIdRaw {
+                kind: MediaKind::Movie,
+                external_ids: ext.clone(),
+                season: None,
+                episode: None,
+            });
+            (id, ext)
+        };
+
+        // Old release, imported a month ago, never got a digital date — past
+        // its week-long grace period and not recent enough to keep trying.
+        let (id_stale, ext_stale) = make_ids("tt9990201");
+        let mut stale = Media {
+            id: id_stale,
+            title: "Ancient, Long Imported".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_stale,
+            released_at: Some(now - chrono::Duration::days(3650)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(30),
+            refreshed_at: Some(now - chrono::Duration::days(30)),
+            ..Default::default()
+        };
+        stale
+            .save(db)
+            .await
+            .unwrap();
+
+        // Old release, but only imported yesterday — still within its
+        // week-long grace period regardless of how old the content is.
+        let (id_new, ext_new) = make_ids("tt9990202");
+        let mut recently_added = Media {
+            id: id_new,
+            title: "Ancient, Just Imported".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_new,
+            released_at: Some(now - chrono::Duration::days(3650)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(1),
+            refreshed_at: Some(now - chrono::Duration::days(1)),
+            ..Default::default()
+        };
+        recently_added
+            .save(db)
+            .await
+            .unwrap();
+
+        // Recent release, imported a month ago — a digital date is still
+        // plausible, so it must keep being retried regardless of import age.
+        let (id_recent_release, ext_recent) = make_ids("tt9990203");
+        let mut recent_release = Media {
+            id: id_recent_release,
+            title: "Recent Release".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_recent,
+            released_at: Some(now - chrono::Duration::days(30)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(30),
+            refreshed_at: Some(now - chrono::Duration::days(30)),
+            ..Default::default()
+        };
+        recent_release
+            .save(db)
+            .await
+            .unwrap();
+
+        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+            .await
+            .unwrap();
+        let ids: HashSet<Uuid> = batch
+            .iter()
+            .map(|m| m.id)
+            .collect();
+
+        assert!(
+            !ids.contains(&id_stale),
+            "old item with no digital date, long imported, must stop being retried"
+        );
+        assert!(
+            ids.contains(&id_new),
+            "recently-imported item must still get its week-long grace period"
+        );
+        assert!(
+            ids.contains(&id_recent_release),
+            "recently-released item must keep being retried regardless of import age"
+        );
+    }
+
+    /// Series never get a digital date from TMDB, so the missing-digital-date
+    /// retry must not pick up ended series; they rely on the status branch.
+    #[tokio::test]
+    async fn get_refreshable_missing_digital_date_branch_is_movie_only() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+
+        let make_id = |kind: MediaKind, imdb: &str| {
+            let ext = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let id = uuid::Uuid::from(&MediaIdRaw {
+                kind: kind.clone(),
+                external_ids: ext.clone(),
+                season: None,
+                episode: None,
+            });
+            (id, ext)
+        };
+
+        // Ended series, created 2 days ago, already refreshed once, and (like
+        // almost every series in practice) never got a `digital_released_at`.
+        // It has already had its refreshed_at set and its status is 'ended',
+        // so neither retry branch should select it.
+        let (id_ended, ext_ended) = make_id(MediaKind::Series, "tt9990401");
+        let mut ended_series = Media {
+            id: id_ended,
+            title: "Ended, No Digital Date".to_string(),
+            kind: MediaKind::Series,
+            external_ids: ext_ended,
+            status: Some(MediaStatus::Ended),
+            released_at: Some(now - chrono::Duration::days(30)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(2),
+            refreshed_at: Some(now - chrono::Duration::days(1)),
+            ..Default::default()
+        };
+        ended_series
+            .save(db)
+            .await
+            .unwrap();
+
+        // Movie with no digital date, created 2 days ago, already refreshed
+        // once — still within its week-long grace period, so it must remain
+        // refreshable exactly as before this fix.
+        let (id_movie, ext_movie) = make_id(MediaKind::Movie, "tt9990402");
+        let mut movie = Media {
+            id: id_movie,
+            title: "Movie, No Digital Date".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext_movie,
+            released_at: Some(now - chrono::Duration::days(30)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(2),
+            refreshed_at: Some(now - chrono::Duration::days(1)),
+            ..Default::default()
+        };
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        // Ongoing series, created 2 days ago, already refreshed once, no
+        // digital date — must still be refreshable via the status-based
+        // series branch (unaffected by this fix).
+        let (id_ongoing, ext_ongoing) = make_id(MediaKind::Series, "tt9990403");
+        let mut ongoing_series = Media {
+            id: id_ongoing,
+            title: "Ongoing, No Digital Date".to_string(),
+            kind: MediaKind::Series,
+            external_ids: ext_ongoing,
+            status: Some(MediaStatus::Continuing),
+            released_at: Some(now - chrono::Duration::days(30)),
+            digital_released_at: None,
+            created_at: now - chrono::Duration::days(2),
+            refreshed_at: Some(now - chrono::Duration::days(1)),
+            ..Default::default()
+        };
+        ongoing_series
+            .save(db)
+            .await
+            .unwrap();
+
+        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+            .await
+            .unwrap();
+        let ids: HashSet<Uuid> = batch
+            .iter()
+            .map(|m| m.id)
+            .collect();
+
+        assert!(
+            !ids.contains(&id_ended),
+            "ended series with no digital date and a recent refresh must not be refreshable"
+        );
+        assert!(
+            ids.contains(&id_movie),
+            "movie with no digital date must still get its week-long grace period"
+        );
+        assert!(
+            ids.contains(&id_ongoing),
+            "ongoing series must still be refreshable via the status-based branch"
+        );
+    }
+
+    /// Non-ended series and no-digital-date movies used to be re-selected
+    /// every night. They now back off to a weekly refresh unless a change is
+    /// plausible (recent add, nearby episode / release date).
+    #[tokio::test]
+    async fn get_refreshable_backs_off_dormant_items() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = chrono::Utc::now().naive_utc();
+        let days = chrono::Duration::days;
+
+        let make_id = |kind: MediaKind, imdb: &str| {
+            let ext = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let id = uuid::Uuid::from(&MediaIdRaw {
+                kind,
+                external_ids: ext.clone(),
+                season: None,
+                episode: None,
+            });
+            (id, ext)
+        };
+
+        // (series imdb, refreshed days ago, optional episode air offset in days)
+        let mut series_ids = Vec::new();
+        for (imdb, refreshed, ep_offset) in [
+            ("tt9991001", Some(2), Some(-100)), // dormant, fresh
+            ("tt9991002", Some(8), Some(-100)), // dormant, stale
+            ("tt9991003", Some(2), Some(5)),    // episode airing in 5 days
+            ("tt9991004", Some(2), Some(-3)),   // episode aired 3 days ago
+            ("tt9991005", Some(2), None),       // no episodes yet
+            ("tt9991006", None, Some(-100)),    // never refreshed
+        ] {
+            let (id, ext) = make_id(MediaKind::Series, imdb);
+            let mut series = Media {
+                id,
+                title: imdb.to_string(),
+                kind: MediaKind::Series,
+                external_ids: ext,
+                status: Some(MediaStatus::Continuing),
+                created_at: now - days(300),
+                refreshed_at: refreshed.map(|d| now - days(d)),
+                ..Default::default()
+            };
+            series
+                .save(db)
+                .await
+                .unwrap();
+            if let Some(off) = ep_offset {
+                let ep_ext = ExternalIds {
+                    imdb: Some(NonEmptyString::try_new(format!("{imdb}0")).unwrap()),
+                    ..Default::default()
+                };
+                let mut ep = Media {
+                    id: uuid::Uuid::from(&MediaIdRaw {
+                        kind: MediaKind::Episode,
+                        external_ids: ep_ext.clone(),
+                        season: Some(1),
+                        episode: Some(1),
+                    }),
+                    title: format!("{imdb} ep"),
+                    kind: MediaKind::Episode,
+                    external_ids: ep_ext,
+                    parent_id: Some(id),
+                    grandparent_id: Some(id),
+                    idx: Some(1),
+                    parent_idx: Some(1),
+                    released_at: Some(now + days(off)),
+                    created_at: now - days(300),
+                    refreshed_at: Some(now - days(2)),
+                    ..Default::default()
+                };
+                ep.save(db)
+                    .await
+                    .unwrap();
+            }
+            series_ids.push(id);
+        }
+
+        let mut movie_ids = Vec::new();
+        // (imdb, created days ago, released days ago, refreshed days ago)
+        for (imdb, created, released, refreshed) in [
+            ("tt9992001", 3, 200, Some(1)),   // added 3 days ago
+            ("tt9992002", 100, 200, Some(1)), // old, refreshed yesterday
+            ("tt9992003", 100, 200, Some(8)), // old, refreshed 8 days ago
+            ("tt9992004", 100, 10, Some(1)),  // released 10 days ago
+            ("tt9992005", 100, 200, None),    // never refreshed
+        ] {
+            let (id, ext) = make_id(MediaKind::Movie, imdb);
+            let mut movie = Media {
+                id,
+                title: imdb.to_string(),
+                kind: MediaKind::Movie,
+                external_ids: ext,
+                released_at: Some(now - days(released)),
+                digital_released_at: None,
+                created_at: now - days(created),
+                refreshed_at: refreshed.map(|d| now - days(d)),
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            movie_ids.push(id);
+        }
+
+        let (batch, _) = Media::get_refreshable(db, 100, None, false)
+            .await
+            .unwrap();
+        let ids: HashSet<Uuid> = batch
+            .iter()
+            .map(|m| m.id)
+            .collect();
+
+        assert!(
+            !ids.contains(&series_ids[0]),
+            "dormant series refreshed 2 days ago must not be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[1]),
+            "dormant series refreshed 8 days ago must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[2]),
+            "series with an episode airing in 5 days must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[3]),
+            "series with an episode aired 3 days ago must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[4]),
+            "series with no episodes yet must be selected"
+        );
+        assert!(
+            ids.contains(&series_ids[5]),
+            "never-refreshed series must be selected"
+        );
+
+        assert!(
+            ids.contains(&movie_ids[0]),
+            "movie added 3 days ago with no digital date must be selected"
+        );
+        assert!(
+            !ids.contains(&movie_ids[1]),
+            "old movie without digital date refreshed yesterday must not be selected"
+        );
+        assert!(
+            ids.contains(&movie_ids[2]),
+            "old movie refreshed 8 days ago must be selected"
+        );
+        assert!(
+            ids.contains(&movie_ids[3]),
+            "movie released within the window must be selected"
+        );
+        assert!(
+            ids.contains(&movie_ids[4]),
+            "never-refreshed movie must be selected"
+        );
+    }
+
+    /// `list_for_popularity_sync` must carry `title`/`kind`/`external_ratings`
+    /// through its minimal projection, not just `id`/`external_ids` — those
+    /// fields aren't optional extras: `Media::upsert` overwrites `title`/
+    /// `kind` unconditionally on conflict (not `COALESCE`d) and replaces
+    /// `external_ratings` whole-column rather than merging it in SQL, so a
+    /// caller that fetched a blank/default value for any of them and wrote
+    /// it back would silently clobber the real title or wipe out unrelated
+    /// rating sources (e.g. TMDB) that a popularity sync never touches.
+    #[tokio::test]
+    async fn list_for_popularity_sync_round_trips_without_clobbering_other_fields() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let ext = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9990301".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let id = Uuid::from(&MediaIdRaw {
+            kind: MediaKind::Movie,
+            external_ids: ext.clone(),
+            season: None,
+            episode: None,
+        });
+        let mut original = Media {
+            id,
+            title: "Real Title".to_string(),
+            kind: MediaKind::Movie,
+            external_ids: ext,
+            external_ratings: Some(ExternalRatings {
+                tmdb: Some(Rating {
+                    score: 8.5,
+                    vote_count: Some(1200),
+                }),
+                remuxdb: None,
+            }),
+            ..Default::default()
+        };
+        original
+            .save(db)
+            .await
+            .unwrap();
+
+        let page = Media::list_for_popularity_sync(db, &[id])
+            .await
+            .unwrap();
+        let mut fetched = page
+            .into_iter()
+            .find(|m| m.id == id)
+            .expect("item should be returned by the projection");
+
+        assert_eq!(fetched.title, "Real Title");
+        assert_eq!(fetched.kind, MediaKind::Movie);
+        assert_eq!(
+            fetched
+                .external_ratings
+                .as_ref()
+                .and_then(|r| r
+                    .tmdb
+                    .as_ref())
+                .map(|r| r.score),
+            Some(8.5),
+            "pre-existing tmdb rating must survive the minimal projection"
+        );
+
+        // Mimic what `persist_metrics` does: merge a new remuxdb rating into
+        // whatever was already there, then upsert the whole object back.
+        fetched
+            .external_ratings
+            .get_or_insert_default()
+            .remuxdb = Some(RemuxDbRatings {
+            score: Some(7.0),
+            score_average: Some(7.0),
+            tomatoes: None,
+            sources: vec![],
+            updated_at: None,
+        });
+        Media::upsert(db, &[fetched])
+            .await
+            .unwrap();
+
+        let stored = Media::get_by_id(db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Real Title", "title must not be clobbered");
+        assert_eq!(stored.kind, MediaKind::Movie, "kind must not be clobbered");
+        let ratings = stored
+            .external_ratings
+            .expect("external_ratings must survive the round trip");
+        assert_eq!(
+            ratings
+                .tmdb
+                .map(|r| r.score),
+            Some(8.5),
+            "unrelated tmdb rating must not be wiped out by the popularity sync"
+        );
+        assert_eq!(
+            ratings
+                .remuxdb
+                .and_then(|r| r.score),
+            Some(7.0),
+            "new remuxdb rating must be persisted"
+        );
+    }
+
     /// TV episode air dates are digital availability dates in practice. A recently
     /// aired episode without a separate digital date must remain visible, while a
     /// future episode must still be hidden.
@@ -9600,6 +13616,104 @@ mod tests {
             external_ids: ext,
             ..Default::default()
         }
+    }
+
+    /// `/items/latest` with no ParentId/IncludeItemTypes sorts the whole media
+    /// table by DateCreated. Without an index on the exact ORDER BY expression
+    /// SQLite scans and sorts every row (all kinds) to return LIMIT rows, which
+    /// makes the endpoint scale with library size (~0.5 s at 1.7M rows).
+    /// The plan must walk `idx_media_created_at_sort` and skip the temp sort.
+    #[tokio::test]
+    async fn date_created_sort_uses_index_not_full_sort() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT * FROM media WHERE 1=1 \
+             ORDER BY {DATE_CREATED_ORDER_EXPR} DESC LIMIT 16"
+        );
+        let plan = sqlx::query(&sql)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_media_created_at_sort"),
+            "DateCreated sort must use idx_media_created_at_sort; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "DateCreated sort must not sort the whole media table; plan: {plan}"
+        );
+    }
+
+    /// DateCreated DESC through get_by_filter returns newest first across kinds,
+    /// honours LIMIT, and treats mixed fractional-second precision correctly.
+    /// Dates are in the future so they sort above the seeded default rows.
+    #[tokio::test]
+    async fn sort_by_date_created_desc_across_kinds() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let rows = [
+            (
+                MediaKind::Movie,
+                "Old Movie",
+                "tt2001",
+                "2099-01-01 10:00:00",
+            ),
+            (
+                MediaKind::Series,
+                "Mid Series",
+                "tt2002",
+                "2099-02-01 10:00:00.123",
+            ),
+            (
+                MediaKind::Movie,
+                "New Movie",
+                "tt2003",
+                "2099-03-01 10:00:00.000001",
+            ),
+        ];
+        for (kind, title, imdb, created) in rows {
+            let mut m = media_row(kind, title, imdb);
+            m.save(db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE media SET created_at = ? WHERE id = ?")
+                .bind(created)
+                .bind(m.id)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![]),
+                sort_by: vec![api::ItemSortBy::DateCreated],
+                sort_order: vec![api::SortOrder::Descending],
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let titles: Vec<String> = result
+            .records
+            .into_iter()
+            .map(|m| m.title)
+            .collect();
+        assert_eq!(titles, vec!["New Movie", "Mid Series"]);
     }
 
     /// CriticRating sorts by rating_critic (descending).
@@ -10027,6 +14141,74 @@ mod tests {
         assert_eq!(titles, vec!["New Series", "Old Series"]);
     }
 
+    /// `ItemSortBy::Default` on a manual collection follows the curated order
+    /// (media_relations.weight) instead of falling back to title order.
+    #[tokio::test]
+    async fn sort_by_default_follows_manual_collection_weight() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut collection = Media {
+            id: uuid::Uuid::new_v4(),
+            title: "Curated".to_string(),
+            kind: MediaKind::Collection,
+            collection_kind: Some(CollectionKind::Manual),
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut zebra = media_row(MediaKind::Movie, "Zebra", "tt7001");
+        zebra
+            .save(db)
+            .await
+            .unwrap();
+        let mut apple = media_row(MediaKind::Movie, "Apple", "tt7002");
+        apple
+            .save(db)
+            .await
+            .unwrap();
+        let mut mango = media_row(MediaKind::Movie, "Mango", "tt7003");
+        mango
+            .save(db)
+            .await
+            .unwrap();
+
+        // Curated order is deliberately not alphabetical: Zebra, Apple, Mango.
+        MediaRelation::add_collection_items(
+            db,
+            &collection.id,
+            &[zebra.id, apple.id, mango.id],
+        )
+        .await
+        .unwrap();
+
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                parent_id: Some(collection.id),
+                parent: Some(collection.clone()),
+                sort_by: vec![api::ItemSortBy::Default],
+                sort_order: vec![api::SortOrder::Ascending],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let titles: Vec<String> = result
+            .records
+            .into_iter()
+            .map(|m| m.title)
+            .collect();
+        assert_eq!(titles, vec!["Zebra", "Apple", "Mango"]);
+    }
+
     /// The Albums view excludes Deezer singles/EPs but keeps albums (including
     /// albums without a stored type).
     #[tokio::test]
@@ -10040,7 +14222,7 @@ mod tests {
 
         let album_row =
             |title: &str, imdb: &str, deezer: i64, kind: Option<AlbumKind>| {
-                let mut ext = ExternalIds {
+                let ext = ExternalIds {
                     imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
                     deezer_album: Some(deezer),
                     ..Default::default()
@@ -10302,6 +14484,2454 @@ mod created_at_ordering_tests {
             "rows tying on DateCreated must be ordered by the client's second \
              key (SortName); getting a different order means the id tiebreaker \
              was injected before it and swallowed the key"
+        );
+    }
+
+    /// Every season and episode of a series must see the series' images:
+    /// they all share one series (and the episodes one season), and the
+    /// series poster is what Jellyfin clients fall back to when a season has
+    /// none of its own (`SeriesPrimaryImageTag`).
+    #[tokio::test]
+    async fn preload_parents_gives_every_child_the_shared_parents_images() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let mut series = Media {
+            id: Uuid::new_v4(),
+            kind: MediaKind::Series,
+            title: "Show".into(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new("tt7000001".to_string()).ok(),
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        series.set_image(ImageKind::Primary, "https://img/series.jpg".into());
+        series
+            .save(&db)
+            .await
+            .unwrap();
+        let child = |kind: MediaKind, parent: Uuid, idx: i64| Media {
+            id: Uuid::new_v4(),
+            kind,
+            title: format!("{idx}"),
+            parent_id: Some(parent),
+            grandparent_id: Some(series.id),
+            idx: Some(idx),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let mut season1 = child(MediaKind::Season, series.id, 1);
+        season1.set_image(ImageKind::Primary, "https://img/s1.jpg".into());
+        let season2 = child(MediaKind::Season, series.id, 2);
+        let episodes: Vec<Media> = (1..=2)
+            .map(|e| child(MediaKind::Episode, season2.id, e))
+            .collect();
+        let mut records = vec![season1.clone(), season2.clone()];
+        records.extend(episodes);
+        for m in records.iter_mut() {
+            m.save(&db)
+                .await
+                .unwrap();
+        }
+
+        Media::preload_parents(&db, &mut records).await;
+
+        let series_tag = |m: &Media| {
+            crate::api::models::db_media_to_item(
+                m.clone(),
+                true,
+                &crate::db::Translations::none(),
+            )
+            .series_primary_image_tag
+        };
+        let expected = series_tag(&records[0]);
+        assert!(expected.is_some(), "season 1 has no series poster tag");
+        for m in &records {
+            assert_eq!(series_tag(m), expected, "{:?} {:?}", m.kind, m.idx);
+        }
+        // Season 2 has no poster of its own: clients show the series poster.
+        let season2_dto = crate::api::models::db_media_to_item(
+            records[1].clone(),
+            true,
+            &crate::db::Translations::none(),
+        );
+        assert!(
+            season2_dto
+                .image_tags
+                .and_then(|t| t.primary)
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod relation_delete_tests {
+    use super::*;
+    use crate::integration_test::new_test_server;
+
+    /// Replacing an item's people runs under DB_WRITE_SEMAPHORE, so the
+    /// delete has to stay cheap: walk the item's own relations and check each
+    /// right side by primary key. `right_media_id IN (SELECT id FROM media
+    /// WHERE kind IN (...))` instead builds a list of every person in the
+    /// library first (seconds on a large one) while holding the write lock.
+    #[tokio::test]
+    async fn delete_by_right_kinds_walks_the_items_own_relations() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut qb = sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN ");
+        MediaRelation::push_delete_by_right_kinds(
+            &mut qb,
+            Uuid::new_v4(),
+            &[MediaKind::Person],
+        );
+        let plan = qb
+            .build()
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("SEARCH media_relations USING COVERING INDEX uniq_media_relation (left_media_id=?)"),
+            "delete must start from the item's own relations; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("LIST SUBQUERY"),
+            "delete must not list every media row of the kind; plan: {plan}"
+        );
+    }
+
+    /// Only the item's relations to the given kinds go; its other relations
+    /// and other items' relations to the same people stay.
+    #[tokio::test]
+    async fn replace_by_right_kinds_only_touches_the_items_relations_of_those_kinds() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let row = |kind: MediaKind, imdb: &str| Media {
+            id: Uuid::new_v4(),
+            title: imdb.into(),
+            kind,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(imdb).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut movie = row(MediaKind::Movie, "tt3200001");
+        let mut other_movie = row(MediaKind::Movie, "tt3200002");
+        let mut old_actor = row(MediaKind::Person, "nm3200003");
+        let mut new_actor = row(MediaKind::Person, "nm3200004");
+        for m in [&mut movie, &mut other_movie, &mut old_actor, &mut new_actor] {
+            m.save(db)
+                .await
+                .unwrap();
+        }
+        let genre = build_genre_relations_from_names(
+            Uuid::nil(),
+            &["Drama".to_string()],
+            MediaKind::Genre,
+        )[0]
+        .1
+        .clone();
+        Media::upsert(db, &[genre.clone()])
+            .await
+            .unwrap();
+        let link = |left_media_id: Uuid, right_media_id: Uuid| MediaRelation {
+            left_media_id,
+            right_media_id,
+            ..Default::default()
+        };
+        MediaRelation::upsert(
+            db,
+            &[
+                link(movie.id, old_actor.id),
+                link(movie.id, genre.id),
+                link(other_movie.id, old_actor.id),
+            ],
+        )
+        .await
+        .unwrap();
+
+        MediaRelation::replace_by_right_kinds(
+            db,
+            movie.id,
+            &[MediaKind::Person],
+            &[link(movie.id, new_actor.id)],
+        )
+        .await
+        .unwrap();
+
+        let mut pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT left_media_id, right_media_id FROM media_relations \
+             WHERE left_media_id IN (?1, ?2)",
+        )
+        .bind(movie.id)
+        .bind(other_movie.id)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        pairs.sort();
+        let mut expected = vec![
+            (movie.id, new_actor.id),
+            (movie.id, genre.id),
+            (other_movie.id, old_actor.id),
+        ];
+        expected.sort();
+        assert_eq!(pairs, expected);
+    }
+
+    #[tokio::test]
+    async fn get_by_filter_skips_person_rows_when_people_not_requested() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut movie = Media {
+            title: "Movie with cast and genre".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new("tt6000001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut person = Media {
+            title: "Cast member".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        let mut genre = Media {
+            title: "Drama".into(),
+            kind: MediaKind::Genre,
+            ..Default::default()
+        };
+        for item in [&mut movie, &mut person, &mut genre] {
+            item.save(db)
+                .await
+                .unwrap();
+        }
+        MediaRelation::upsert(
+            db,
+            &[
+                MediaRelation {
+                    left_media_id: movie.id,
+                    right_media_id: person.id,
+                    role: Some(RelationRole::Actor),
+                    ..Default::default()
+                },
+                MediaRelation {
+                    left_media_id: movie.id,
+                    right_media_id: genre.id,
+                    role: Some(RelationRole::Catalog),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let result = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                id: Some(vec![movie.id]),
+                include_relations: true,
+                include_people: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let relations = result.records[0]
+            .relations
+            .as_ref()
+            .unwrap();
+        assert!(
+            relations
+                .iter()
+                .any(|(_, related)| related.kind == MediaKind::Genre)
+        );
+        assert!(
+            relations
+                .iter()
+                .all(|(_, related)| related.kind != MediaKind::Person)
+        );
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    use crate::{db::MediaIdRaw, integration_test::new_test_server};
+
+    /// A search for "frozen", as AIO and TMDB answer it.
+    #[test]
+    fn search_results_with_the_same_title_and_year_and_no_conflicting_ids_are_one() {
+        let movie =
+            |title: &str, year: i32, imdb: Option<&str>, tmdb: Option<i64>| Media {
+                id: Uuid::new_v4(),
+                kind: MediaKind::Movie,
+                title: title.to_string(),
+                released_at: chrono::NaiveDate::from_ymd_opt(year, 6, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0)),
+                external_ids: ExternalIds {
+                    imdb: imdb
+                        .and_then(|id| NonEmptyString::try_new(id.to_string()).ok()),
+                    tmdb,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        let results = vec![
+            // In the library, with both ids.
+            movie("Frozen", 2010, Some("tt1323045"), Some(44363)),
+            // AIO, IMDb only: another film, its IMDb id differs.
+            movie("Frozen", 2010, Some("tt1611845"), None),
+            movie("Frozen Land", 2005, Some("tt0388318"), None),
+            // TMDB, TMDB only. 95174 differs from the stored film's TMDB id,
+            // so it goes with AIO's.
+            movie("Frozen", 2010, None, Some(95174)),
+            movie("frozen land ", 2005, None, Some(18279)),
+            // Same title, another year.
+            movie("Frozen", 2005, None, Some(26041)),
+            // No year: nothing to compare.
+            Media {
+                released_at: None,
+                ..movie("Frozen Land", 2005, None, Some(1))
+            },
+        ];
+        let kept: Vec<_> = Media::dedupe_by_title_year(results.clone())
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                results[0].id,
+                results[1].id,
+                results[2].id,
+                results[5].id,
+                results[6].id
+            ]
+        );
+    }
+
+    /// Phase 2: a stored row richer than the incoming item must still be
+    /// found. Stored has `{imdb, kitsu}`, keyed under its kitsu-derived id;
+    /// incoming only carries `{imdb}`. The old candidate-UUID scheme only
+    /// ever generated candidates from the incoming item, so this always
+    /// missed — the bug this phase fixes.
+    #[tokio::test]
+    async fn finds_a_stored_row_richer_than_the_incoming_item() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let imdb = NonEmptyString::try_new("tt37532356".to_string()).unwrap();
+        let stored_ext = ExternalIds {
+            imdb: Some(imdb.clone()),
+            kitsu: Some(50023),
+            ..Default::default()
+        };
+        let stored_raw = MediaIdRaw {
+            kind: MediaKind::Series,
+            external_ids: stored_ext.clone(),
+            season: None,
+            episode: None,
+        };
+        let mut stored = Media {
+            id: Uuid::from(&stored_raw),
+            title: "Stored".into(),
+            kind: MediaKind::Series,
+            external_ids: stored_ext,
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let incoming_ext = ExternalIds {
+            imdb: Some(imdb),
+            ..Default::default()
+        };
+
+        let found =
+            Media::find_by_external_ids(&ctx.db, &MediaKind::Series, &incoming_ext)
+                .await
+                .expect("stored row should be found by its imdb id alone");
+        assert_eq!(found, stored.id);
+
+        let incoming = Media {
+            id: Uuid::new_v4(),
+            title: "Incoming".into(),
+            kind: MediaKind::Series,
+            external_ids: incoming_ext,
+            ..Default::default()
+        };
+        let existing = Media::find_existing_id_by_ext(&ctx.db, &incoming).await;
+        assert_eq!(
+            existing,
+            Some(stored.id),
+            "find_existing_id_by_ext must delegate to the external-id lookup"
+        );
+    }
+
+    /// Multi-match: incoming carries two ids that resolve to two different
+    /// stored rows. The stronger id (imdb over custom_stremio_id) wins, per
+    /// priority. Both stored rows carry an id from {imdb, custom_stremio_id}
+    /// so each independently satisfies the Movie external-ID requirement.
+    #[tokio::test]
+    async fn strongest_id_wins_on_ambiguous_match() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let imdb_ext = ExternalIds {
+            imdb: Some(NonEmptyString::try_new("tt9999999".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let imdb_raw = MediaIdRaw {
+            kind: MediaKind::Movie,
+            external_ids: imdb_ext.clone(),
+            season: None,
+            episode: None,
+        };
+        let mut imdb_row = Media {
+            id: Uuid::from(&imdb_raw),
+            title: "By imdb".into(),
+            kind: MediaKind::Movie,
+            external_ids: imdb_ext.clone(),
+            ..Default::default()
+        };
+        imdb_row
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let stremio_ext = ExternalIds {
+            custom_stremio_id: Some("addon:other".to_string()),
+            ..Default::default()
+        };
+        let stremio_raw = MediaIdRaw {
+            kind: MediaKind::Movie,
+            external_ids: stremio_ext.clone(),
+            season: None,
+            episode: None,
+        };
+        let mut stremio_row = Media {
+            id: Uuid::from(&stremio_raw),
+            title: "By stremio id".into(),
+            kind: MediaKind::Movie,
+            external_ids: stremio_ext.clone(),
+            ..Default::default()
+        };
+        stremio_row
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let incoming_ext = ExternalIds {
+            imdb: imdb_ext.imdb,
+            custom_stremio_id: stremio_ext.custom_stremio_id,
+            ..Default::default()
+        };
+
+        let found =
+            Media::find_by_external_ids(&ctx.db, &MediaKind::Movie, &incoming_ext)
+                .await
+                .expect("ambiguous match should still resolve");
+        assert_eq!(found, imdb_row.id, "imdb outranks custom_stremio_id");
+    }
+
+    /// Regression: `json_extract` returns SQLite's INTEGER storage class for
+    /// a numeric field like tmdb/tvdb/kitsu/deezer_*. Binding the probe as
+    /// TEXT made the comparison `INTEGER = '123'` — SQLite never coerces
+    /// across storage classes in a bare `=`, so this could never match.
+    #[tokio::test]
+    async fn matches_a_stored_row_by_tmdb_id_alone() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let mut stored = Media {
+            id: Uuid::new_v4(),
+            title: "Heat".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: Some(NonEmptyString::try_new("tt0113277".to_string()).unwrap()),
+                tmdb: Some(949),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stored
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let incoming_ext = ExternalIds {
+            tmdb: Some(949),
+            ..Default::default()
+        };
+        let found =
+            Media::find_by_external_ids(&ctx.db, &MediaKind::Movie, &incoming_ext)
+                .await;
+        assert_eq!(found, Some(stored.id));
+    }
+
+    /// Phase 4: Artist/Album/Track dedup now runs through the same indexed
+    /// external-id lookup as Movie/Series, not the deleted UUID-candidate
+    /// fallback.
+    #[tokio::test]
+    async fn finds_a_stored_artist_by_deezer_id() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let ext = ExternalIds {
+            deezer_artist: Some(123456),
+            ..Default::default()
+        };
+        let mut artist = Media {
+            id: Uuid::new_v4(),
+            title: "Test Artist".into(),
+            kind: MediaKind::Artist,
+            external_ids: ext.clone(),
+            ..Default::default()
+        };
+        artist
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let found =
+            Media::find_by_external_ids(&ctx.db, &MediaKind::Artist, &ext).await;
+        assert_eq!(found, Some(artist.id));
+    }
+
+    /// Album/Track accept either a deezer id or a youtube id (see
+    /// `validate()`); both must be reachable by `find_by_external_ids`.
+    #[tokio::test]
+    async fn finds_a_stored_album_by_youtube_id_alone() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let ext = ExternalIds {
+            youtube_id: Some("PLxyz".to_string()),
+            ..Default::default()
+        };
+        let mut album = Media {
+            id: Uuid::new_v4(),
+            title: "Test Album".into(),
+            kind: MediaKind::Album,
+            external_ids: ext.clone(),
+            ..Default::default()
+        };
+        album
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let found = Media::find_by_external_ids(&ctx.db, &MediaKind::Album, &ext).await;
+        assert_eq!(found, Some(album.id));
+    }
+}
+
+#[cfg(test)]
+mod genre_ids_filter_tests {
+    use super::*;
+    use crate::integration_test::new_test_server;
+
+    /// Regression test for the `genre_ids` filter rewrite: it used to be a
+    /// correlated `EXISTS` re-evaluated per row of `media` (18s+ on a real
+    /// library, since it gives the planner nothing on `media` itself to
+    /// seek — see issue investigation), now an `id IN (SELECT ... FROM
+    /// media_relations WHERE right_media_id IN (...))` semi-join that can
+    /// seek `idx_media_relations_right_left`. Must keep matching exactly
+    /// what it matched before: direct genre relations, plus tracks
+    /// inheriting their parent album's genre (music genres are only ever
+    /// persisted at album level, not per-track).
+    #[tokio::test]
+    async fn genre_ids_matches_direct_relations_and_track_album_fallback() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let genre_pairs = build_genre_relations_from_names(
+            Uuid::nil(),
+            &["Action".to_string()],
+            MediaKind::Genre,
+        );
+        let genre = genre_pairs[0]
+            .1
+            .clone();
+        Media::upsert(&ctx.db, &[genre.clone()])
+            .await
+            .unwrap();
+
+        let mut tagged_movie = Media {
+            id: Uuid::new_v4(),
+            title: "Tagged Movie".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new("tt3000001").ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        tagged_movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut untagged_movie = Media {
+            id: Uuid::new_v4(),
+            title: "Untagged Movie".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new("tt3000002").ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        untagged_movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        MediaRelation::upsert(
+            &ctx.db,
+            &[MediaRelation {
+                left_media_id: tagged_movie.id,
+                right_media_id: genre.id,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut tagged_album = Media {
+            id: Uuid::new_v4(),
+            title: "Tagged Album".into(),
+            kind: MediaKind::Album,
+            external_ids: ExternalIds {
+                deezer_album: Some(3000003),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        tagged_album
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut untagged_album = Media {
+            id: Uuid::new_v4(),
+            title: "Untagged Album".into(),
+            kind: MediaKind::Album,
+            external_ids: ExternalIds {
+                deezer_album: Some(3000004),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        untagged_album
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        MediaRelation::upsert(
+            &ctx.db,
+            &[MediaRelation {
+                left_media_id: tagged_album.id,
+                right_media_id: genre.id,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut track_in_tagged_album = Media {
+            id: Uuid::new_v4(),
+            title: "Track In Tagged Album".into(),
+            kind: MediaKind::Track,
+            parent_id: Some(tagged_album.id),
+            external_ids: ExternalIds {
+                deezer_track: Some(3000005),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        track_in_tagged_album
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let mut track_in_untagged_album = Media {
+            id: Uuid::new_v4(),
+            title: "Track In Untagged Album".into(),
+            kind: MediaKind::Track,
+            parent_id: Some(untagged_album.id),
+            external_ids: ExternalIds {
+                deezer_track: Some(3000006),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        track_in_untagged_album
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let result = Media::get_by_filter(
+            &ctx.db,
+            &MediaFilter {
+                genre_ids: Some(vec![genre.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let names: std::collections::HashSet<String> = result
+            .records
+            .iter()
+            .map(|m| {
+                m.title
+                    .clone()
+            })
+            .collect();
+
+        assert!(
+            names.contains("Tagged Movie"),
+            "direct movie relation should match: {names:?}"
+        );
+        assert!(
+            !names.contains("Untagged Movie"),
+            "unrelated movie should not match: {names:?}"
+        );
+        assert!(
+            names.contains("Track In Tagged Album"),
+            "track should inherit its album's genre: {names:?}"
+        );
+        assert!(
+            !names.contains("Track In Untagged Album"),
+            "track in an unrelated album should not match: {names:?}"
+        );
+    }
+
+    /// `hidden_by_policy` follows the listing rules: a title the policy hides
+    /// is reported, a stream follows its title, containers and people always
+    /// pass, a title without a database row (a remote search result) counts as
+    /// hidden, and a policy that restricts nothing (or only hides collections)
+    /// hides nothing.
+    #[tokio::test]
+    async fn hidden_by_policy_follows_the_listing_rules() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let movie = |age: i32, tmdb: i64| Media {
+            kind: MediaKind::Movie,
+            certification_age: Some(age),
+            external_ids: ExternalIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut kids = movie(0, 9_000_101);
+        let mut adult = movie(16, 9_000_102);
+        kids.save(&db)
+            .await
+            .unwrap();
+        adult
+            .save(&db)
+            .await
+            .unwrap();
+        let mut adult_stream = Media {
+            kind: MediaKind::Stream,
+            parent_id: Some(adult.id),
+            ..Default::default()
+        };
+        adult_stream
+            .save(&db)
+            .await
+            .unwrap();
+        let remote = movie(0, 9_000_103);
+        let items = [
+            kids.clone(),
+            adult.clone(),
+            adult_stream.clone(),
+            remote.clone(),
+            Media {
+                kind: MediaKind::Collection,
+                ..Default::default()
+            },
+            Media {
+                kind: MediaKind::Person,
+                ..Default::default()
+            },
+        ];
+
+        let mut user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+        let hidden = Media::hidden_by_policy(&db, &user, &items)
+            .await
+            .unwrap();
+        assert!(hidden.is_empty(), "an unrestricted policy hid {hidden:?}");
+
+        // Hiding a collection hides that collection row only, not content.
+        user.policy
+            .as_mut()
+            .unwrap()
+            .0
+            .filter_rules = Some(remux_sdks::remux::CollectionFilter {
+            groups: vec![remux_sdks::remux::FilterGroup {
+                rules: vec![remux_sdks::remux::FilterRule::CollectionId {
+                    op: remux_sdks::remux::SetOp::NotIn,
+                    ids: vec![Uuid::from_u128(1)],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let hidden = Media::hidden_by_policy(&db, &user, &items)
+            .await
+            .unwrap();
+        assert!(hidden.is_empty(), "a collection-only policy hid {hidden:?}");
+
+        user.policy
+            .as_mut()
+            .unwrap()
+            .0
+            .max_parental_rating = Some(12);
+        let hidden = Media::hidden_by_policy(&db, &user, &items)
+            .await
+            .unwrap();
+        assert_eq!(
+            hidden,
+            HashSet::from([adult.id, adult_stream.id, remote.id])
+        );
+    }
+
+    /// Similar titles apply the user's policy in the query that picks the page:
+    /// hidden titles take no slot, so a page stays full, and the total leaves
+    /// them out.
+    #[tokio::test]
+    async fn similar_by_genres_applies_policy_before_paging() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genre = Media {
+            kind: MediaKind::Genre,
+            ..Default::default()
+        };
+        genre
+            .save(&db)
+            .await
+            .unwrap();
+        let mut source = Media {
+            kind: MediaKind::Movie,
+            certification_age: Some(0),
+            external_ids: ExternalIds {
+                tmdb: Some(9_000_200),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        source
+            .save(&db)
+            .await
+            .unwrap();
+        let mut movies = vec![source.id];
+        let mut kids = HashSet::new();
+        // Adult titles come first, so they would fill the page if they were
+        // dropped only after it was cut.
+        for (i, age) in [16, 16, 16, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let mut m = Media {
+                kind: MediaKind::Movie,
+                certification_age: Some(age),
+                external_ids: ExternalIds {
+                    tmdb: Some(9_000_201 + i as i64),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(&db)
+                .await
+                .unwrap();
+            if age == 0 {
+                kids.insert(m.id);
+            }
+            movies.push(m.id);
+        }
+        let links: Vec<MediaRelation> = movies
+            .iter()
+            .map(|id| MediaRelation {
+                left_media_id: *id,
+                right_media_id: genre.id,
+                ..Default::default()
+            })
+            .collect();
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+
+        let mut user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+        let (page, total) = Media::get_similar_by_genres(&db, &source.id, &user, 3, 0)
+            .await
+            .unwrap();
+        assert_eq!((page.len(), total), (3, 6), "unrestricted user");
+
+        user.policy
+            .as_mut()
+            .unwrap()
+            .0
+            .max_parental_rating = Some(12);
+        let (page, total) = Media::get_similar_by_genres(&db, &source.id, &user, 3, 0)
+            .await
+            .unwrap();
+        let ids: HashSet<Uuid> = page
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, kids, "the page holds only visible titles");
+        assert_eq!(total, 3, "the total leaves out hidden titles");
+    }
+
+    /// The genre counts behind the weights are cached, so a second request
+    /// runs no counting queries and scores the same until they expire.
+    #[tokio::test]
+    async fn similar_by_genres_caches_genre_counts() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genre = Media {
+            kind: MediaKind::Genre,
+            ..Default::default()
+        };
+        genre
+            .save(&db)
+            .await
+            .unwrap();
+        let save_movie = |i: i64| {
+            let db = db.clone();
+            async move {
+                let mut m = Media {
+                    kind: MediaKind::Movie,
+                    external_ids: ExternalIds {
+                        tmdb: Some(9_000_400 + i),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                m.save(&db)
+                    .await
+                    .unwrap();
+                m.id
+            }
+        };
+        let (source, other) = (save_movie(0).await, save_movie(1).await);
+        let links: Vec<MediaRelation> = [source, other]
+            .iter()
+            .map(|id| MediaRelation {
+                left_media_id: *id,
+                right_media_id: genre.id,
+                ..Default::default()
+            })
+            .collect();
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+
+        let (first, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!((first[0].1 - (3.0f64 / 2.0).ln()).abs() < 1e-9);
+
+        // More movies would make the genre rarer, but the cached counts
+        // still apply.
+        for i in 2..6 {
+            save_movie(i).await;
+        }
+        let (second, _) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+    }
+
+    /// Similar titles weight each shared genre by its rarity: sharing a genre
+    /// few titles have counts for more than sharing one most titles have.
+    #[tokio::test]
+    async fn similar_by_genres_weights_rare_genres_higher() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut genres = HashMap::new();
+        for name in [
+            "Animation",
+            "Adventure",
+            "Comedy",
+            "Family",
+            "Fantasy",
+            "Action",
+        ] {
+            let mut g = Media {
+                kind: MediaKind::Genre,
+                title: name.into(),
+                ..Default::default()
+            };
+            g.save(&db)
+                .await
+                .unwrap();
+            genres.insert(name, g.id);
+        }
+        let library: [(&str, &[&str]); 12] = [
+            ("Toy Story", &["Animation", "Adventure", "Comedy", "Family"]),
+            ("The Hangover", &["Comedy"]),
+            ("Superbad", &["Comedy"]),
+            ("Mean Girls", &["Comedy"]),
+            ("Bridesmaids", &["Comedy"]),
+            ("Step Brothers", &["Comedy"]),
+            ("Home Alone", &["Comedy", "Family"]),
+            ("Raiders of the Lost Ark", &["Adventure", "Action"]),
+            ("Ratatouille", &["Animation", "Comedy"]),
+            ("Finding Nemo", &["Animation", "Family"]),
+            ("Jumanji", &["Adventure", "Comedy", "Family", "Fantasy"]),
+            ("Up", &["Animation", "Adventure", "Comedy", "Family"]),
+        ];
+        let mut titles = HashMap::new();
+        let mut links = Vec::new();
+        for (i, (title, movie_genres)) in library
+            .iter()
+            .enumerate()
+        {
+            let mut m = Media {
+                kind: MediaKind::Movie,
+                title: (*title).into(),
+                external_ids: ExternalIds {
+                    tmdb: Some(9_000_300 + i as i64),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(&db)
+                .await
+                .unwrap();
+            titles.insert(m.id, *title);
+            for g in *movie_genres {
+                links.push(MediaRelation {
+                    left_media_id: m.id,
+                    right_media_id: genres[g],
+                    ..Default::default()
+                });
+            }
+        }
+        MediaRelation::upsert(&db, &links)
+            .await
+            .unwrap();
+        let source = titles
+            .iter()
+            .find(|(_, t)| **t == "Toy Story")
+            .map(|(id, _)| *id)
+            .unwrap();
+
+        let user = crate::db::User {
+            policy: Some(sqlx::types::Json(crate::api::UserPolicy::default())),
+            ..Default::default()
+        };
+        let (page, total) = Media::get_similar_by_genres(&db, &source, &user, 6, 0)
+            .await
+            .unwrap();
+        let ranked: Vec<&str> = page
+            .iter()
+            .map(|(id, _)| titles[id])
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                "Up",
+                "Jumanji",
+                "Finding Nemo",
+                "Ratatouille",
+                "Home Alone",
+                "Raiders of the Lost Ark",
+            ],
+            "titles sharing rarer genres rank first"
+        );
+        assert_eq!(total, 11);
+    }
+
+    /// A filter without a limit can match more rows than SQLite allows bound
+    /// variables in one statement (32766). The per-record follow-up lookups
+    /// (tags, images, relations, user state) must still work for such a result.
+    #[tokio::test]
+    async fn get_by_filter_handles_more_records_than_sqlite_variable_limit() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+
+        const N: i64 = 33_000;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO media (id, title, kind, external_ids, locked_fields, created_at, updated_at) \
+             SELECT randomblob(16), 'movie ' || i, 'movie', '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n",
+        )
+        .bind(N)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let result = Media::get_by_filter(
+            &db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Movie]),
+                include_relations: true,
+                include_user_state: true,
+                user_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("get_by_filter must not fail on a large result");
+        assert_eq!(
+            result
+                .records
+                .len() as i64,
+            N
+        );
+    }
+
+    /// Same limit for the per-kind count lookups: those errors are only
+    /// logged, so a big unpaged Persons or Series listing used to come back
+    /// with every count missing instead of failing.
+    #[tokio::test]
+    async fn get_by_filter_counts_more_records_than_sqlite_variable_limit() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+
+        const N: i64 = 33_000;
+        let movie_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO media (id, title, kind, external_ids, locked_fields, created_at, updated_at) \
+             VALUES (?1, 'the movie', 'movie', '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        )
+        .bind(movie_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        // N people all credited in the one movie, and N series with one episode each.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO media (id, title, kind, external_ids, locked_fields, created_at, updated_at) \
+             SELECT randomblob(16), k || ' ' || i, k, '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+             FROM n, (SELECT 'person' AS k UNION ALL SELECT 'series')",
+        )
+        .bind(N)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, role) \
+             SELECT lower(hex(randomblob(16))), ?1, id, 'actor' FROM media WHERE kind = 'person'",
+        )
+        .bind(movie_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media (id, title, kind, grandparent_id, external_ids, locked_fields, created_at, updated_at) \
+             SELECT randomblob(16), 'episode', 'episode', id, '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+             FROM media WHERE kind = 'series'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let people = Media::get_by_filter(
+            &db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Person]),
+                include_child_count: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        assert_eq!(people.len() as i64, N);
+        assert!(
+            people
+                .iter()
+                .all(|p| p.movie_count == Some(1) && p.child_count == Some(1)),
+            "every person should have a movie count of 1"
+        );
+
+        let series = Media::get_by_filter(
+            &db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Series]),
+                include_child_count: true,
+                include_user_state: true,
+                user_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        assert_eq!(series.len() as i64, N);
+        assert!(
+            series
+                .iter()
+                .all(|s| s.recursive_item_count == Some(1)
+                    && s.unplayed_item_count == Some(1)),
+            "every series should have one (unplayed) episode"
+        );
+    }
+
+    async fn save_titled(db: &sqlx::SqlitePool, title: &str, kind: MediaKind) -> Uuid {
+        let collection_kind =
+            (kind == MediaKind::Collection).then_some(CollectionKind::Manual);
+        let external_ids = if kind == MediaKind::Collection {
+            ExternalIds::default()
+        } else {
+            ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt_{}",
+                    title.replace(' ', "_")
+                ))
+                .ok(),
+                ..Default::default()
+            }
+        };
+        let mut m = Media {
+            title: title.to_string(),
+            kind,
+            collection_kind,
+            external_ids,
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m.id
+    }
+
+    fn collection_id_filter(
+        op: remux_sdks::remux::SetOp,
+        ids: Vec<Uuid>,
+    ) -> remux_sdks::remux::CollectionFilter {
+        remux_sdks::remux::CollectionFilter {
+            groups: vec![remux_sdks::remux::FilterGroup {
+                rules: vec![remux_sdks::remux::FilterRule::CollectionId { op, ids }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    async fn titles_of(db: &sqlx::SqlitePool, filter: MediaFilter) -> Vec<String> {
+        Media::get_by_filter(db, &filter)
+            .await
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|m| m.title)
+            .collect()
+    }
+
+    /// A smart collection of collections picks its members by collection id.
+    #[tokio::test]
+    async fn smart_collection_of_collections_selects_members_by_collection_id() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let a = save_titled(db, "Pick A", MediaKind::Collection).await;
+        let b = save_titled(db, "Pick B", MediaKind::Collection).await;
+        save_titled(db, "Leave C", MediaKind::Collection).await;
+
+        let titles = titles_of(
+            db,
+            MediaFilter {
+                kind: Some(vec![MediaKind::Collection]),
+                filter_rules: Some(collection_id_filter(
+                    remux_sdks::remux::SetOp::In,
+                    vec![a, b],
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut got = titles.clone();
+        got.sort();
+        assert_eq!(got, vec!["Pick A", "Pick B"], "{titles:?}");
+    }
+
+    /// A user policy's collection rule hides collection rows; it must never
+    /// be applied to media, whose ids are never collection ids (#588).
+    #[tokio::test]
+    async fn policy_collection_rule_does_not_filter_content() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        save_titled(db, "Policy Movie One", MediaKind::Movie).await;
+        save_titled(db, "Policy Movie Two", MediaKind::Movie).await;
+        let some_collection =
+            save_titled(db, "Some Collection", MediaKind::Collection).await;
+
+        for op in [
+            remux_sdks::remux::SetOp::In,
+            remux_sdks::remux::SetOp::NotIn,
+        ] {
+            let titles = titles_of(
+                db,
+                MediaFilter {
+                    kind: Some(vec![MediaKind::Movie]),
+                    policy_filter: Some(collection_id_filter(
+                        op,
+                        vec![some_collection],
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(
+                titles.contains(&"Policy Movie One".to_string()),
+                "{titles:?}"
+            );
+            assert!(
+                titles.contains(&"Policy Movie Two".to_string()),
+                "{titles:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_collection_rule_still_hides_and_allows_collection_rows() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let shown = save_titled(db, "Shown Collection", MediaKind::Collection).await;
+        let hidden = save_titled(db, "Hidden Collection", MediaKind::Collection).await;
+
+        let hide = titles_of(
+            db,
+            MediaFilter {
+                kind: Some(vec![MediaKind::Collection]),
+                policy_filter: Some(collection_id_filter(
+                    remux_sdks::remux::SetOp::NotIn,
+                    vec![hidden],
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(hide.contains(&"Shown Collection".to_string()), "{hide:?}");
+        assert!(!hide.contains(&"Hidden Collection".to_string()), "{hide:?}");
+
+        let only = titles_of(
+            db,
+            MediaFilter {
+                kind: Some(vec![MediaKind::Collection]),
+                policy_filter: Some(collection_id_filter(
+                    remux_sdks::remux::SetOp::In,
+                    vec![shown],
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(only, vec!["Shown Collection"], "{only:?}");
+    }
+
+    /// A policy `CollectionTag` rule shows or hides collection rows by tag
+    /// (case-insensitively), like `CollectionId`, and leaves content alone
+    /// (#589).
+    #[tokio::test]
+    async fn policy_collection_tag_rule_hides_and_allows_collection_rows() {
+        use remux_sdks::remux::{CollectionFilter, FilterGroup, FilterRule, SetOp};
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mine = save_titled(db, "Picks For Anna", MediaKind::Collection).await;
+        let theirs = save_titled(db, "Picks For Ben", MediaKind::Collection).await;
+        save_titled(db, "Untagged Collection", MediaKind::Collection).await;
+        save_titled(db, "Tag Rule Movie", MediaKind::Movie).await;
+        for (id, tag) in [(mine, "for:anna"), (theirs, "For:Ben")] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+                .bind(id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let tag_filter = |op: SetOp, tag: &str| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![FilterRule::CollectionTag {
+                    op,
+                    values: vec![tag.to_string()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let collections = |policy| MediaFilter {
+            kind: Some(vec![MediaKind::Collection]),
+            policy_filter: Some(policy),
+            ..Default::default()
+        };
+
+        let hide =
+            titles_of(db, collections(tag_filter(SetOp::NotIn, "FOR:BEN"))).await;
+        assert!(hide.contains(&"Picks For Anna".to_string()), "{hide:?}");
+        assert!(
+            hide.contains(&"Untagged Collection".to_string()),
+            "{hide:?}"
+        );
+        assert!(!hide.contains(&"Picks For Ben".to_string()), "{hide:?}");
+
+        let only = titles_of(db, collections(tag_filter(SetOp::In, "for:anna"))).await;
+        assert_eq!(only, vec!["Picks For Anna"]);
+
+        // An id rule and a tag rule both allow: a row passes either.
+        let mut both = tag_filter(SetOp::In, "for:anna");
+        both.groups[0]
+            .rules
+            .push(FilterRule::CollectionId {
+                op: SetOp::In,
+                ids: vec![theirs],
+            });
+        let mut got = titles_of(db, collections(both)).await;
+        got.sort();
+        assert_eq!(got, vec!["Picks For Anna", "Picks For Ben"]);
+
+        for op in [SetOp::In, SetOp::NotIn] {
+            let movies = titles_of(
+                db,
+                MediaFilter {
+                    kind: Some(vec![MediaKind::Movie]),
+                    policy_filter: Some(tag_filter(op, "for:anna")),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(movies.contains(&"Tag Rule Movie".to_string()), "{movies:?}");
+        }
+    }
+
+    /// The child count of a smart collection of collections must match what
+    /// opening it shows: members the user's policy hides are not counted.
+    #[tokio::test]
+    async fn smart_collection_child_count_excludes_collections_the_policy_hides() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let a = save_titled(db, "Count A", MediaKind::Collection).await;
+        let b = save_titled(db, "Count B", MediaKind::Collection).await;
+        let mut parent = Media {
+            title: "Smart Parent".to_string(),
+            kind: MediaKind::Collection,
+            collection_kind: Some(CollectionKind::Smart),
+            collection_media_kind: Some(CollectionMediaKind::Collection),
+            collection_smart_filter: Some(collection_id_filter(
+                remux_sdks::remux::SetOp::In,
+                vec![a, b],
+            )),
+            ..Default::default()
+        };
+        parent
+            .save(db)
+            .await
+            .unwrap();
+
+        let count_with = |policy: Option<remux_sdks::remux::CollectionFilter>| {
+            let parent_id = parent.id;
+            async move {
+                Media::get_by_filter(
+                    db,
+                    &MediaFilter {
+                        id: Some(vec![parent_id]),
+                        kind: Some(vec![MediaKind::Collection]),
+                        include_child_count: true,
+                        policy_filter: policy,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .records
+                .into_iter()
+                .next()
+                .and_then(|m| m.child_count)
+            }
+        };
+
+        assert_eq!(count_with(None).await, Some(2));
+        assert_eq!(
+            count_with(Some(collection_id_filter(
+                remux_sdks::remux::SetOp::NotIn,
+                vec![b]
+            )))
+            .await,
+            Some(1),
+            "the hidden member must not be counted"
+        );
+    }
+
+    /// `/userviews` only needs to know whether a smart collection has members:
+    /// empty ones are dropped, the others are kept without a reported count.
+    #[tokio::test]
+    async fn childless_smart_collections_are_dropped_without_counting() {
+        use remux_sdks::remux::{CollectionFilter, FilterGroup, FilterRule, SetOp};
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        save_titled(db, "A movie", MediaKind::Movie).await;
+        let mut ids = Vec::new();
+        for (title, rules) in [
+            ("Filled", vec![]),
+            (
+                "Empty",
+                vec![FilterRule::Genre {
+                    op: SetOp::Is,
+                    values: vec!["No such genre".into()],
+                }],
+            ),
+        ] {
+            let mut c = Media {
+                title: title.to_string(),
+                kind: MediaKind::Collection,
+                collection_kind: Some(CollectionKind::Smart),
+                collection_media_kind: Some(CollectionMediaKind::Movie),
+                collection_smart_filter: Some(CollectionFilter {
+                    groups: vec![FilterGroup {
+                        rules,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                promoted: true,
+                ..Default::default()
+            };
+            c.save(db)
+                .await
+                .unwrap();
+            ids.push(c.id);
+        }
+        let query = |include_child_count| {
+            let ids = ids.clone();
+            async move {
+                Media::get_by_filter(
+                    db,
+                    &MediaFilter {
+                        id: Some(ids),
+                        kind: Some(vec![MediaKind::Collection]),
+                        exclude_childless: true,
+                        include_child_count,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .records
+            }
+        };
+
+        let records = query(false).await;
+        assert_eq!(
+            records
+                .iter()
+                .map(|m| m
+                    .title
+                    .as_str())
+                .collect::<Vec<_>>(),
+            vec!["Filled"]
+        );
+        assert_eq!(records[0].child_count, None);
+
+        let counted = query(true).await;
+        assert_eq!(counted.len(), 1);
+        assert_eq!(counted[0].child_count, Some(1));
+    }
+
+    /// A person's filmography (and a studio's titles) must be driven from
+    /// `idx_media_relations_right_left`: the person has a few dozen credits,
+    /// while a correlated EXISTS makes SQLite walk every movie and series
+    /// and probe the relation index once per row. On a 93K-title library that
+    /// was 0.25 s per query, and opening a cast member in Infuse fires enough
+    /// of them in parallel to hit the 30 s get_by_filter timeout.
+    #[tokio::test]
+    async fn person_and_studio_filters_seek_the_relation_index() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let person_ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut qb = sqlx::QueryBuilder::new(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind IN ('movie', 'series')",
+        );
+        push_related_to_any(&mut qb, &person_ids);
+        let plan = qb
+            .build()
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("SEARCH mr USING COVERING INDEX idx_media_relations_right_left (right_media_id=?)"),
+            "relation filter must seek the people/studios side first; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("CORRELATED"),
+            "relation filter must not re-run per media row; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("SEARCH media USING INDEX idx_media_kind"),
+            "relation filter must not walk every movie and series; plan: {plan}"
+        );
+    }
+
+    /// The watchlist and ignore filters list the user's few flagged rows
+    /// from the partial index and look the media up from there. A
+    /// per-media-row `EXISTS` would probe `user_media_state` for every movie
+    /// and series in the library.
+    #[tokio::test]
+    async fn user_flag_filters_seek_the_partial_index() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let user = Uuid::new_v4();
+        for (column, index) in [
+            ("watchlist", "idx_ums_user_watchlist"),
+            ("ignored", "idx_ums_user_ignored"),
+        ] {
+            let mut qb = sqlx::QueryBuilder::new(
+                "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind IN ('movie', 'series')",
+            );
+            push_user_flag_filter(&mut qb, Some(user), column, Some(true));
+            let plan = qb
+                .build()
+                .fetch_all(&db)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<String, _>(3))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                plan.contains(&format!("USING COVERING INDEX {index} (user_id=?)")),
+                "{column} filter must seek the flagged rows; plan: {plan}"
+            );
+            assert!(
+                !plan.contains("CORRELATED"),
+                "{column} filter must not re-run per media row; plan: {plan}"
+            );
+        }
+    }
+
+    /// The person filter keeps returning exactly the titles the person is
+    /// credited in, of the requested kinds.
+    #[tokio::test]
+    async fn person_ids_filter_returns_only_credited_titles() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let title = |kind: MediaKind, name: &str, imdb: &str| Media {
+            id: Uuid::new_v4(),
+            title: name.into(),
+            kind,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(imdb).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut person = title(MediaKind::Person, "Actor", "nm3100001");
+        let mut credited_movie = title(MediaKind::Movie, "Credited Movie", "tt3100002");
+        let mut credited_series =
+            title(MediaKind::Series, "Credited Series", "tt3100003");
+        let mut other_movie = title(MediaKind::Movie, "Other Movie", "tt3100004");
+        for m in [
+            &mut person,
+            &mut credited_movie,
+            &mut credited_series,
+            &mut other_movie,
+        ] {
+            m.save(&ctx.db)
+                .await
+                .unwrap();
+        }
+        MediaRelation::upsert(
+            &ctx.db,
+            &[credited_movie.id, credited_series.id].map(|left_media_id| {
+                MediaRelation {
+                    left_media_id,
+                    right_media_id: person.id,
+                    ..Default::default()
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let result = Media::get_by_filter(
+            &ctx.db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Movie, MediaKind::Series]),
+                person_ids: Some(vec![person.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut names: Vec<String> = result
+            .records
+            .into_iter()
+            .map(|m| m.title)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Credited Movie", "Credited Series"]);
+    }
+}
+
+#[cfg(test)]
+mod played_filter_plan_tests {
+    use super::*;
+
+    /// `sqlite_stat1` rows for `media` and `user_media_state` exactly as the
+    /// server's own `PRAGMA optimize` left them on a real library (1.93M media
+    /// rows, ~1.55M of them episodes). Sampled stats like these put every
+    /// `kind` at ~400 rows (`idx_media_kind_grandparent '1933995 401 59'`).
+    const SAMPLED_STATS: &[(&str, &str, &str)] = &[
+        (
+            "user_media_state",
+            "idx_user_media_state_media_raw",
+            "2456 1",
+        ),
+        ("user_media_state", "idx_ums_media_id", "2458 1"),
+        (
+            "user_media_state",
+            "idx_ums_user_last_played",
+            "2458 2001 401",
+        ),
+        ("user_media_state", "idx_ums_user_media", "2458 2001 1 1 1"),
+        (
+            "user_media_state",
+            "idx_ums_user_play_state",
+            "2458 2001 1001 286 1 1 1",
+        ),
+        (
+            "user_media_state",
+            "sqlite_autoindex_user_media_state_1",
+            "2458 2001 1",
+        ),
+        ("media", "idx_media_created_at_sort", "1933995 401"),
+        ("media", "idx_media_kind_released_at", "1933995 401 36"),
+        ("media", "idx_media_ext_stremio_id", "0 0"),
+        ("media", "idx_media_ext_kitsu", "0 0"),
+        ("media", "idx_media_ext_tvdb", "29649 1"),
+        ("media", "idx_media_ext_tmdb", "1825840 4"),
+        ("media", "idx_media_ext_imdb", "57497 1"),
+        ("media", "idx_media_ext_stremio_id_unique", "0 0 0"),
+        ("media", "idx_media_ext_kitsu_unique", "0 0 0"),
+        ("media", "idx_media_ext_tvdb_unique", "12307 2001 1"),
+        ("media", "idx_media_ext_tmdb_unique", "61290 2001 1"),
+        ("media", "idx_media_ext_imdb_unique", "57497 2001 1"),
+        ("media", "idx_media_ext_youtube_id", "0 0"),
+        ("media", "idx_media_ext_deezer_track", "166 1"),
+        ("media", "idx_media_ext_deezer_album", "253 3"),
+        ("media", "idx_media_ext_deezer_artist", "88 4"),
+        (
+            "media",
+            "idx_media_grandparent_kind_idx",
+            "1268697 55 9 9 1",
+        ),
+        ("media", "idx_media_parent_kind_idx", "1284856 19 19 1"),
+        ("media", "idx_media_parent_kind_release", "1933995 37 36 3"),
+        ("media", "idx_media_kind_avail_sentinel", "1933995 401 36"),
+        ("media", "idx_media_released_year", "1292783 52"),
+        ("media", "idx_media_id_kind_gp", "1933995 1 1 1"),
+        ("media", "idx_media_kind_lower_title", "1933995 401 1"),
+        ("media", "idx_media_kind_grandparent", "1933995 401 59"),
+        ("media", "idx_media_kind_enabled", "1933995 401 401"),
+        ("media", "idx_media_live_end", "1933995 8"),
+        ("media", "idx_media_digital_released_at", "1933995 4"),
+        ("media", "idx_media_released_at", "1933995 4"),
+        ("media", "idx_media_title", "1933995 1"),
+        ("media", "idx_media_grandparent_id", "1933995 106"),
+        ("media", "idx_media_parent_id", "1933995 37"),
+        ("media", "idx_media_idx", "1933995 2001"),
+        ("media", "sqlite_autoindex_media_1", "1933995 1"),
+    ];
+
+    async fn plan_with_sampled_stats(sql: &str, user_id: Option<&Uuid>) -> String {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sqlite_stat1")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (tbl, idx, stat) in SAMPLED_STATS {
+            sqlx::query("INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES (?, ?, ?)")
+                .bind(tbl)
+                .bind(idx)
+                .bind(stat)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        // Reload the planner's statistics from sqlite_stat1.
+        sqlx::query("ANALYZE sqlite_schema")
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut q = sqlx::query(sql);
+        if let Some(user_id) = user_id {
+            q = q.bind(user_id);
+            q = q.bind(user_id);
+        }
+        q.fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn assert_rollup_starts_from_play_state(plan: &str) {
+        let rollup: Vec<&str> = plan
+            .split(" | ")
+            .skip_while(|step| !step.starts_with("UNION"))
+            .skip(1)
+            .collect();
+        assert!(
+            rollup.len() == 2
+                && rollup[0].starts_with("SEARCH ums ")
+                && rollup[1].starts_with("SEARCH ep ")
+                && rollup[1].contains("(id=?"),
+            "the rollup must look episodes up by id from the user's play state; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("idx_media_kind_grandparent"),
+            "the rollup must not walk every episode in the library; plan: {plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unplayed_filter_uses_composite_user_media_index() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let user_id = Uuid::new_v4();
+        let plan = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT media.id FROM media WHERE kind IN ('movie', 'series') \
+             AND NOT EXISTS (SELECT 1 FROM user_media_state ums \
+                             WHERE ums.media_id = media.id AND ums.user_id = ? \
+                               AND ums.play_count > 0)",
+        )
+        .bind(user_id)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<String, _>(3))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+        assert!(
+            plan.contains(
+                "SEARCH ums USING INDEX idx_ums_user_media (user_id=? AND media_id=?)"
+            ) || plan.contains(
+                "SEARCH ums USING INDEX sqlite_autoindex_user_media_state_1 (user_id=? AND media_id=?)"
+            ),
+            "IsUnplayed must probe a composite (user_id, media_id) index; plan: {plan}"
+        );
+        assert!(
+            !plan.contains("SCAN ums"),
+            "IsUnplayed must not scan user_media_state; plan: {plan}"
+        );
+    }
+
+    /// The played=true filter (Played / IsPlayed in item listings) rolls
+    /// episode plays up to their series. With the stats `PRAGMA optimize`
+    /// leaves behind, a plain JOIN lets SQLite start from
+    /// `idx_media_kind_grandparent` and walk every episode in the library
+    /// (0.92 s per query on 1.55M episodes) instead of the user's few hundred
+    /// play-state rows (0.017 s).
+    #[tokio::test]
+    async fn played_filter_rollup_starts_from_play_state() {
+        let user_id = Uuid::new_v4();
+        let mut qb = sqlx::QueryBuilder::new(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind IN ('series')",
+        );
+        push_played_filter(&mut qb, Some(&user_id));
+        let sql = qb
+            .sql()
+            .to_string();
+        let plan = plan_with_sampled_stats(&sql, Some(&user_id)).await;
+        assert_rollup_starts_from_play_state(&plan);
+    }
+
+    /// The played filter still returns series through their played episodes,
+    /// and movies played directly, for the requesting user only.
+    #[tokio::test]
+    async fn played_filter_rolls_episodes_up_to_their_series() {
+        let (_s, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let row = |kind: MediaKind, imdb: &str, grandparent_id: Option<Uuid>| Media {
+            id: Uuid::new_v4(),
+            title: imdb.into(),
+            kind,
+            grandparent_id,
+            idx: grandparent_id.map(|_| 1),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(imdb).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut watched = row(MediaKind::Series, "tt3300001", None);
+        let mut others = row(MediaKind::Series, "tt3300002", None);
+        let mut unwatched = row(MediaKind::Series, "tt3300003", None);
+        let mut movie = row(MediaKind::Movie, "tt3300004", None);
+        let mut ep = row(MediaKind::Episode, "tt3300005", Some(watched.id));
+        let mut others_ep = row(MediaKind::Episode, "tt3300006", Some(others.id));
+        let mut unwatched_ep = row(MediaKind::Episode, "tt3300007", Some(unwatched.id));
+        for m in [
+            &mut watched,
+            &mut others,
+            &mut unwatched,
+            &mut movie,
+            &mut ep,
+            &mut others_ep,
+            &mut unwatched_ep,
+        ] {
+            m.save(db)
+                .await
+                .unwrap();
+        }
+        for (user_id, media_id) in
+            [(uid, ep.id), (uid, movie.id), (other, others_ep.id)]
+        {
+            sqlx::query(
+                "INSERT INTO user_media_state (user_id, media_id, play_count) \
+                 VALUES (?, ?, 1)",
+            )
+            .bind(user_id)
+            .bind(media_id)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+
+        let mut titles: Vec<String> = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![MediaKind::Movie, MediaKind::Series]),
+                user_state: Some(crate::db::UserMediaStateFilter {
+                    user_id: Some(uid),
+                    played: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect();
+        titles.sort();
+        // The user's played movie and the series of their played episode;
+        // not another user's series, not an unwatched one.
+        assert_eq!(titles, vec!["tt3300001", "tt3300004"]);
+    }
+
+    /// Same rollup in the smart-collection `Played` rule.
+    #[tokio::test]
+    async fn played_rule_rollup_starts_from_play_state() {
+        let user_id = Uuid::new_v4();
+        let (rule_sql, negated) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::Played { value: true },
+            Some(&user_id),
+            false,
+        )
+        .unwrap();
+        assert!(!negated);
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind IN ('series') AND {rule_sql}"
+        );
+        let plan = plan_with_sampled_stats(&sql, None).await;
+        assert_rollup_starts_from_play_state(&plan);
+    }
+
+    fn tag_rule(op: remux_sdks::remux::SetOp, values: &[&str]) -> String {
+        let (sql, _) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::Tag {
+                op,
+                values: values
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        sql
+    }
+
+    /// The `Tag` rule must look tags up through `idx_media_tags_tag`
+    /// (`tag COLLATE NOCASE`) instead of scanning every row of `media_tags`
+    /// with `lower(tag)`.
+    #[tokio::test]
+    async fn tag_rule_uses_the_nocase_tag_index() {
+        use remux_sdks::remux::SetOp;
+        for (op, values) in [
+            (SetOp::Is, vec!["Sci-Fi"]),
+            (SetOp::In, vec!["Sci-Fi", "Drama"]),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM media WHERE {}",
+                tag_rule(op, &values)
+            );
+            let plan = plan_with_sampled_stats(&sql, None).await;
+            assert!(
+                plan.contains("idx_media_tags_tag"),
+                "the tag lookup must use the NOCASE tag index; plan: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN mt"),
+                "the tag lookup must not scan media_tags; plan: {plan}"
+            );
+        }
+    }
+
+    /// Matching stays case-insensitive whatever the case of the stored tag
+    /// and of the rule value.
+    #[tokio::test]
+    async fn tag_rule_matches_tags_case_insensitively() {
+        use remux_sdks::remux::SetOp;
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let mut m = Media {
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                tmdb: Some(9_000_301),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(m.id)
+            .bind("Sci-Fi Night")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (op, value, expected) in [
+            (SetOp::Is, "sci-fi night", 1),
+            (SetOp::Is, "SCI-FI NIGHT", 1),
+            (SetOp::Is, "sci-fi", 0),
+            (SetOp::In, "SCI-fi Night", 1),
+            (SetOp::In, "other", 0),
+        ] {
+            let label = format!("{op:?} {value}");
+            let sql = format!("SELECT id FROM media WHERE {}", tag_rule(op, &[value]));
+            let rows = sqlx::query(&sql)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), expected, "{label}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    fn youtube(id: &str) -> Trailer {
+        Trailer {
+            source: TrailerSource::Youtube(id.into()),
+            name: None,
+        }
+    }
+
+    fn direct(url: &str, name: &str) -> Trailer {
+        Trailer {
+            source: TrailerSource::Url(url.into()),
+            name: Some(name.into()),
+        }
+    }
+
+    fn movie(trailers: Option<Vec<Trailer>>) -> Media {
+        Media {
+            title: "Inception".into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new("tt1375666".to_string()).ok(),
+                ..Default::default()
+            },
+            trailers,
+            ..Default::default()
+        }
+    }
+
+    /// A field listed as cleared is written as NULL; any other field left
+    /// out keeps its stored value, as before.
+    #[tokio::test]
+    async fn upsert_writes_cleared_fields_as_null() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut item = movie(None);
+        item.description = NonEmptyString::try_new("A dream.".to_string()).ok();
+        item.runtime = Some(8880);
+        item.country = Some("US".into());
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+
+        item.description = None;
+        item.runtime = None;
+        item.country = None;
+        item.cleared = vec![ClearedField::Description, ClearedField::Runtime];
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+
+        let (description, runtime, country): (
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT description, runtime, country FROM media WHERE id = ?",
+        )
+        .bind(item.id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(description, None);
+        assert_eq!(runtime, None);
+        assert_eq!(country.as_deref(), Some("US"));
+    }
+
+    async fn trailer_urls(db: &SqlitePool, owner: &Uuid) -> Vec<String> {
+        Media::trailer_rows(db, owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                assert_eq!(row.kind, MediaKind::Trailer);
+                assert_eq!(row.parent_id, Some(*owner));
+                match row
+                    .stream_info
+                    .unwrap()
+                    .descriptor
+                {
+                    crate::stream::StreamDescriptor::Http { url, .. } => url,
+                    other => panic!("unexpected descriptor {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_trailer_is_found_by_id_but_never_listed() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut item =
+            movie(Some(vec![direct("https://cdn.example/a.mp4", "A 1080p")]));
+        item.save(db)
+            .await
+            .unwrap();
+        let trailer = Media::trailer_rows(db, &item.id)
+            .await
+            .unwrap()
+            .remove(0);
+
+        let by_id = Media::get_by_filter(
+            db,
+            &MediaFilter {
+                id: Some(vec![trailer.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        assert_eq!(
+            by_id
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            [trailer.id]
+        );
+
+        let listed = Media::get_by_filter(db, &MediaFilter::default())
+            .await
+            .unwrap()
+            .records;
+        assert!(
+            listed
+                .iter()
+                .all(|m| m.kind != MediaKind::Trailer)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|m| m.id == item.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_an_item_syncs_a_row_per_direct_trailer() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut item = movie(Some(vec![
+            youtube("cdx31ak4KbQ"),
+            direct("https://cdn.example/a.mp4", "A 1080p"),
+            direct("https://cdn.example/b.mp4", "B 720p"),
+        ]));
+        item.save(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            trailer_urls(db, &item.id).await,
+            ["https://cdn.example/a.mp4", "https://cdn.example/b.mp4"]
+        );
+        let first_ids: Vec<Uuid> = Media::trailer_rows(db, &item.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+
+        // Written without trailers: the rows stay.
+        let mut partial = movie(None);
+        partial.id = item.id;
+        partial
+            .save(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            trailer_urls(db, &item.id)
+                .await
+                .len(),
+            2
+        );
+
+        // One dropped, one kept: the kept row keeps its id.
+        item.trailers = Some(vec![direct("https://cdn.example/b.mp4", "B 720p")]);
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        let rows = Media::trailer_rows(db, &item.id)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, first_ids[1]);
+
+        // No direct trailers left: no rows left.
+        item.trailers = Some(vec![youtube("cdx31ak4KbQ")]);
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        assert!(
+            trailer_urls(db, &item.id)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_youtube_ids_become_typed_trailers() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mut item = movie(None);
+        item.save(db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media SET trailers = ? WHERE id = ?")
+            .bind(r#"["cdx31ak4KbQ", "JE9z-gy4De4"]"#)
+            .bind(item.id)
+            .execute(db)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/202611160001_typed_trailers.sql"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+
+        let stored = Media::get_by_id(db, &item.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.trailers,
+            Some(vec![youtube("cdx31ak4KbQ"), youtube("JE9z-gy4De4")])
+        );
+    }
+
+    #[test]
+    fn stremio_metas_keep_their_trailers_typed() {
+        let meta: sdks::stremio::Meta = serde_json::from_value(serde_json::json!({
+            "id": "tt1375666",
+            "type": "movie",
+            "name": "Inception",
+            "trailerStreams": [{"ytId": "cdx31ak4KbQ", "title": "Inception"}],
+            "links": [{"trailers": "https://cdn.example/a.mp4", "provider": "A 1080p"}]
+        }))
+        .unwrap();
+        let media = Media::try_from(meta).unwrap();
+        assert_eq!(
+            media.trailers,
+            Some(vec![
+                Trailer {
+                    source: TrailerSource::Youtube("cdx31ak4KbQ".into()),
+                    name: Some("Inception".into()),
+                },
+                direct("https://cdn.example/a.mp4", "A 1080p"),
+            ])
+        );
+
+        let without: sdks::stremio::Meta = serde_json::from_value(serde_json::json!({
+            "id": "tt1375666", "type": "movie", "name": "Inception"
+        }))
+        .unwrap();
+        assert_eq!(
+            Media::try_from(without)
+                .unwrap()
+                .trailers,
+            None
         );
     }
 }

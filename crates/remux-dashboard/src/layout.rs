@@ -126,15 +126,15 @@ pub fn DashboardLayout() -> Element {
     let mut logged_in = use_context::<Signal<bool>>();
     let mut sidebar_open = use_signal(|| false);
     let route = use_route::<Route>();
+    let is_iptv = matches!(route, Route::IptvRoute { .. });
 
     let page_title = match route {
         Route::DashboardRoute => "Remux",
         Route::AddonsRoute => "Addons",
         Route::LibraryRoute => "Library",
-        Route::IptvRoute => "IPTV",
+        Route::IptvRoute { .. } => "IPTV",
+        Route::StreamingGeneralRoute => "Streaming General",
         Route::StreamingGroupsRoute => "Stream Groups",
-        Route::StreamingProbingRoute => "Probing",
-        Route::StreamingP2pRoute => "P2P",
         Route::SettingsGeneralRoute => "General",
         Route::SettingsPlaybackRoute => "Playback",
         Route::SettingsSearchRoute => "Search",
@@ -217,6 +217,11 @@ pub fn DashboardLayout() -> Element {
                         icon: "tasks",
                         active: route == Route::TasksRoute,
                         on_click: move |_| { navigator().push(Route::TasksRoute); sidebar_open.set(false); },
+                    }
+                    NavItem {
+                        label: "Logs",
+                        active: route == Route::LogsRoute,
+                        on_click: move |_| { navigator().push(Route::LogsRoute); sidebar_open.set(false); },
                     }
 
                     div { class: "nav-divider" }

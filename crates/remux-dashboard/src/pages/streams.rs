@@ -4,11 +4,11 @@ use crate::{
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    common_audio_languages, format_size_rule, language_label, CreateStreamGroup,
-    CreateStreamGroupRequest, DeleteStreamGroup, FilterMatchMode,
-    GetStreamGroupPreview, GetSystemConfiguration, ListStreamGroups, NumericOp,
-    ServerConfiguration, SetOp, StreamCodec, StreamFilter, StreamGroupDto,
-    StreamGroupPreviewDto, StreamQuality, StreamResolution, StreamRule,
+    common_audio_languages, format_bitrate_rule, format_size_rule, language_label,
+    AddonDto, CreateStreamGroup, CreateStreamGroupRequest, DeleteStreamGroup,
+    FilterMatchMode, GetStreamGroupPreview, GetSystemConfiguration, ListAddons,
+    ListStreamGroups, NumericOp, ServerConfiguration, SetOp, StreamCodec, StreamFilter,
+    StreamGroupDto, StreamGroupPreviewDto, StreamQuality, StreamResolution, StreamRule,
     UpdateStreamGroup, UpdateStreamGroupRequest, UpdateSystemConfiguration,
 };
 use uuid::Uuid;
@@ -18,6 +18,7 @@ pub(crate) fn StreamRuleRow(
     idx: usize,
     rule: StreamRule,
     rules: Signal<Vec<StreamRule>>,
+    addons: Signal<Vec<AddonDto>>,
 ) -> Element {
     let field_val = match &rule {
         StreamRule::Resolution { .. } => "resolution",
@@ -25,19 +26,30 @@ pub(crate) fn StreamRuleRow(
         StreamRule::Codec { .. } => "codec",
         StreamRule::Size { .. } => "size",
         StreamRule::AudioLanguage { .. } => "audio_language",
+        StreamRule::Addon { .. } => "addon",
+        StreamRule::SubtitleLanguage { .. } => "subtitle_language",
+        StreamRule::Bitrate { .. } => "bitrate",
+        StreamRule::Cached { .. } => "cached",
     };
     let is_size = field_val == "size";
+    let is_numeric = is_size || field_val == "bitrate";
+    let is_cached = field_val == "cached";
     let op_not_in = match &rule {
         StreamRule::Resolution { op, .. }
         | StreamRule::Quality { op, .. }
         | StreamRule::Codec { op, .. }
-        | StreamRule::AudioLanguage { op, .. } => matches!(op, SetOp::NotIn),
-        StreamRule::Size { .. } => false,
+        | StreamRule::AudioLanguage { op, .. }
+        | StreamRule::SubtitleLanguage { op, .. }
+        | StreamRule::Addon { op, .. } => matches!(op, SetOp::NotIn),
+        StreamRule::Size { .. }
+        | StreamRule::Bitrate { .. }
+        | StreamRule::Cached { .. } => false,
     };
     let size_op = match &rule {
-        StreamRule::Size { op, .. } => Some(*op),
+        StreamRule::Size { op, .. } | StreamRule::Bitrate { op, .. } => Some(*op),
         _ => None,
     };
+    let cached_value = matches!(&rule, StreamRule::Cached { value: true });
 
     rsx! {
         div { style: "display:flex;align-items:flex-start;gap:6px",
@@ -54,6 +66,12 @@ pub(crate) fn StreamRuleRow(
                             "audio_language" => {
                                 StreamRule::AudioLanguage { op: SetOp::In, values: vec![] }
                             }
+                            "addon" => StreamRule::Addon { op: SetOp::In, values: vec![] },
+                            "subtitle_language" => {
+                                StreamRule::SubtitleLanguage { op: SetOp::In, values: vec![] }
+                            }
+                            "bitrate" => StreamRule::Bitrate { op: NumericOp::Gt, value: 0 },
+                            "cached" => StreamRule::Cached { value: true },
                             "size"   => StreamRule::Size { op: NumericOp::Gt, value: 0 },
                             _        => StreamRule::Resolution { op: SetOp::In, values: vec![] },
                         };
@@ -64,6 +82,9 @@ pub(crate) fn StreamRuleRow(
                 option { value: "codec", selected: field_val == "codec", "Codec" }
                 option { value: "size", selected: is_size, "Size" }
                 option { value: "audio_language", selected: field_val == "audio_language", "Audio Language" }
+                option { value: "subtitle_language", selected: field_val == "subtitle_language", "Subtitle Language" }
+                option { value: "cached",     selected: is_cached,                "Cached" }
+                option { value: "addon", selected: field_val == "addon", "Addon" }
             }
             // Operator selector
             select {
@@ -71,16 +92,24 @@ pub(crate) fn StreamRuleRow(
                 style: "flex:1",
                 onchange: move |e| {
                     if let Some(r) = rules.write().get_mut(idx) {
-                        if is_size {
+                        if is_numeric {
                             let new_op = match e.value().as_str() {
                                 "lt"     => NumericOp::Lt,
                                 "eq"     => NumericOp::Eq,
                                 "not_eq" => NumericOp::NotEq,
                                 _        => NumericOp::Gt,
                             };
-                            if let StreamRule::Size { value, .. } = r.clone() {
-                                *r = StreamRule::Size { op: new_op, value };
+                            match r.clone() {
+                                StreamRule::Size { value, .. } => {
+                                    *r = StreamRule::Size { op: new_op, value };
+                                }
+                                StreamRule::Bitrate { value, .. } => {
+                                    *r = StreamRule::Bitrate { op: new_op, value };
+                                }
+                                _ => {}
                             }
+                        } else if is_cached {
+                            *r = StreamRule::Cached { value: e.value() == "true" };
                         } else {
                             let new_op = if e.value() == "not_in" { SetOp::NotIn } else { SetOp::In };
                             *r = match r.clone() {
@@ -88,16 +117,23 @@ pub(crate) fn StreamRuleRow(
                                 StreamRule::Quality { values, .. }     => StreamRule::Quality { op: new_op, values },
                                 StreamRule::Codec { values, .. }      => StreamRule::Codec  { op: new_op, values },
                                 StreamRule::AudioLanguage { values, .. } => StreamRule::AudioLanguage { op: new_op, values },
-                                StreamRule::Size { .. } => unreachable!("is_size branch handles Size"),
+                                StreamRule::SubtitleLanguage { values, .. } => StreamRule::SubtitleLanguage { op: new_op, values },
+                                StreamRule::Addon { values, .. } => StreamRule::Addon { op: new_op, values },
+                                other @ (StreamRule::Size { .. }
+                                | StreamRule::Bitrate { .. }
+                                | StreamRule::Cached { .. }) => other,
                             };
                         }
                     }
                 },
-                if is_size {
+                if is_numeric {
                     option { value: "gt",     selected: size_op == Some(NumericOp::Gt),    ">" }
                     option { value: "lt",     selected: size_op == Some(NumericOp::Lt),    "<" }
                     option { value: "eq",     selected: size_op == Some(NumericOp::Eq),    "=" }
                     option { value: "not_eq", selected: size_op == Some(NumericOp::NotEq), "≠" }
+                } else if is_cached {
+                    option { value: "true",  selected: cached_value,  "Cached" }
+                    option { value: "false", selected: !cached_value, "Not cached" }
                 } else {
                     option { value: "in",     selected: !op_not_in, "In" }
                     option { value: "not_in", selected:  op_not_in, "Not in" }
@@ -134,6 +170,68 @@ pub(crate) fn StreamRuleRow(
                                     },
                                 }
                                 "GiB"
+                            }
+                        }
+                    }
+                } else if field_val == "bitrate" {
+                    {
+                        // Stored as bits per second; the field shows Mbps.
+                        let mbps = match &rule {
+                            StreamRule::Bitrate { value, .. } => *value as f64 / 1_000_000.0,
+                            _ => 0.0,
+                        };
+                        let mbps_str = format!("{mbps:.2}");
+                        rsx! {
+                            label { style: "display:flex;align-items:center;gap:4px;font-size:.82rem",
+                                input {
+                                    r#type: "number",
+                                    class: "select-input",
+                                    style: "width:90px",
+                                    step: "0.1",
+                                    min: "0",
+                                    value: "{mbps_str}",
+                                    onchange: move |e| {
+                                        let bps = (e.value().parse::<f64>().unwrap_or(0.0)
+                                            * 1_000_000.0)
+                                            .round() as i64;
+                                        if let Some(r) = rules.write().get_mut(idx) {
+                                            if let StreamRule::Bitrate { op, .. } = r.clone() {
+                                                *r = StreamRule::Bitrate { op, value: bps };
+                                            }
+                                        }
+                                    },
+                                }
+                                "Mbps"
+                            }
+                        }
+                    }
+                } else if is_cached {
+                    span { style: "font-size:.78rem;color:var(--text-muted)",
+                        "Streams whose cache state is unknown are left out of the group."
+                    }
+                } else if field_val == "subtitle_language" {
+                    div { style: "display:grid;grid-template-columns:1fr 1fr;gap:6px;width:100%",
+                        for (code, name) in common_audio_languages() {
+                            {
+                                let code = code.to_string();
+                                let checked = match &rule {
+                                    StreamRule::SubtitleLanguage { values, .. } => values.contains(&code),
+                                    _ => false,
+                                };
+                                rsx! {
+                                    label { style: "display:flex;align-items:center;gap:3px;font-size:.82rem;cursor:pointer",
+                                        Switch {
+                                            checked,
+                                            on_change: move |v| {
+                                                if let Some(StreamRule::SubtitleLanguage { values, .. }) = rules.write().get_mut(idx) {
+                                                    if v { if !values.contains(&code) { values.push(code.clone()); } }
+                                                    else { values.retain(|c| c != &code); }
+                                                }
+                                            },
+                                        }
+                                        "{name}"
+                                    }
+                                }
                             }
                         }
                     }
@@ -208,6 +306,28 @@ pub(crate) fn StreamRuleRow(
                             }
                         }
                     }
+                } else if field_val == "addon" {
+                    for addon in addons.read().iter() {
+                        {
+                            let addon_id = addon.id;
+                            let addon_name = addon.name.clone();
+                            let checked = match &rule { StreamRule::Addon { values, .. } => values.contains(&addon_id), _ => false };
+                            rsx! {
+                                label { style: "display:flex;align-items:center;gap:3px;font-size:.82rem;cursor:pointer",
+                                    Switch {
+                                        checked,
+                                        on_change: move |v| {
+                                            if let Some(StreamRule::Addon { values, .. }) = rules.write().get_mut(idx) {
+                                                if v { if !values.contains(&addon_id) { values.push(addon_id); } }
+                                                else { values.retain(|a| a != &addon_id); }
+                                            }
+                                        },
+                                    }
+                                    "{addon_name}"
+                                }
+                            }
+                        }
+                    }
                 } else {
                     for codec in StreamCodec::all() {
                         {
@@ -251,6 +371,7 @@ pub(crate) fn StreamRuleRow(
 pub(crate) fn StreamFilterEditor(
     match_mode: Signal<FilterMatchMode>,
     rules: Signal<Vec<StreamRule>>,
+    addons: Signal<Vec<AddonDto>>,
 ) -> Element {
     let rule_count = rules
         .read()
@@ -279,7 +400,7 @@ pub(crate) fn StreamFilterEditor(
                 }
             }
             for (idx, rule) in rules.read().iter().enumerate() {
-                StreamRuleRow { key: "{idx}", idx, rule: rule.clone(), rules }
+                StreamRuleRow { key: "{idx}", idx, rule: rule.clone(), rules, addons }
             }
             button {
                 class: "btn btn-ghost",
@@ -296,18 +417,20 @@ pub(crate) fn StreamFilterEditor(
 #[component]
 pub fn StreamGroupsCard(app_state: AppState) -> Element {
     let mut groups: Signal<Vec<StreamGroupDto>> = use_signal(Vec::new);
+    let addons: Signal<Vec<AddonDto>> = use_signal(Vec::new);
+    let mut groups_enabled = use_signal(|| true);
     let mut show_ungrouped = use_signal(|| true);
+    let mut auto_sort_groups = use_signal(|| false);
     let mut base_cfg: Signal<Option<ServerConfiguration>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
-    let mut refresh = use_signal(|| 0_u32);
+    let mut page_refresh = use_signal(|| 0_u32);
 
     // Create modal state
     let mut show_create = use_signal(|| false);
     let mut create_name = use_signal(String::new);
     let mut create_match: Signal<FilterMatchMode> = use_signal(|| FilterMatchMode::All);
     let mut create_rules: Signal<Vec<StreamRule>> = use_signal(Vec::new);
-    let mut create_priority = use_signal(|| 0_i64);
     let mut creating = use_signal(|| false);
 
     // Edit modal state
@@ -331,13 +454,16 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
     let mut preview_data: Signal<Option<StreamGroupPreviewDto>> = use_signal(|| None);
     let mut preview_loading = use_signal(|| false);
     let mut preview_error: Signal<Option<String>> = use_signal(|| None);
+    let mut preview_refresh = use_signal(|| 0_u32);
 
     let app_state_preview = app_state.clone();
     use_effect(move || {
         let imdb = preview_imdb
             .read()
             .clone();
-        let _r = *refresh.read();
+        // depend on the following two signals; will re-trigger effect
+        let _page_refresh = *page_refresh.read();
+        let _preview_refresh = *preview_refresh.read();
         if imdb.is_empty() {
             return;
         }
@@ -362,8 +488,9 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
     });
 
     let app_state_effect = app_state.clone();
+    let mut addons_effect = addons;
     use_effect(move || {
-        let _r = *refresh.read();
+        let _r = *page_refresh.read();
         loading.set(true);
         let client = app_state_effect.clone();
         spawn(async move {
@@ -373,11 +500,25 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
             let cfg_res = client
                 .execute(GetSystemConfiguration)
                 .await;
+            if let Ok(a) = client
+                .execute(ListAddons)
+                .await
+            {
+                addons_effect.set(a);
+            }
             match (groups_res, cfg_res) {
                 (Ok(g), Ok(cfg)) => {
+                    groups_enabled.set(
+                        cfg.stream_groups_enabled
+                            .unwrap_or(true),
+                    );
                     show_ungrouped.set(
                         cfg.stream_groups_show_ungrouped
                             .unwrap_or(true),
+                    );
+                    auto_sort_groups.set(
+                        cfg.stream_groups_auto_sort
+                            .unwrap_or(false),
                     );
                     base_cfg.set(Some(cfg));
                     groups.set(g);
@@ -450,7 +591,6 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                         create_name.set(String::new());
                         create_match.set(FilterMatchMode::All);
                         create_rules.set(vec![]);
-                        create_priority.set(0);
                         show_create.set(true);
                     },
                     "+ New Group"
@@ -465,16 +605,23 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                 } else if groups.read().is_empty() {
                     EmptyState { message: "No stream groups — create one to consolidate similar streams." }
                 } else {
-                    div { class: "row-list",
-                        for group in groups.read().clone() {
-                            {
+                    {
+                        let group_items = groups.read().clone();
+                        let list_key = group_items
+                            .iter()
+                            .map(|group| group.id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(":");
+                        let items: Vec<Element> = group_items
+                            .into_iter()
+                            .map(|group| {
                                 let gid = group.id;
                                 let gid_del = group.id;
                                 rsx! {
                                     div {
                                         class: "flex items-center border-b border-[var(--border)] hover:bg-[var(--row-hover)]",
                                         key: "{group.id}",
-                                        div { class: "flex-1 min-w-0 px-3 py-[10px]",
+                                        div { class: "h-full flex-1 min-w-0 px-3 py-[10px]",
                                             div { style: "font-weight:500;font-size:.85rem", "{group.name}" }
                                             div { style: "font-size:.72rem;color:var(--text-muted);margin-top:3px;display:flex;flex-wrap:wrap;gap:4px",
                                                 for rule in group.filter.rules.iter() {
@@ -499,6 +646,25 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                             StreamRule::Size { op, value } => {
                                                                 (format_size_rule(*op, *value), false, "background:rgba(245,158,11,.12);color:rgb(217,119,6);padding:1px 6px;border-radius:4px")
                                                             }
+                                                            StreamRule::SubtitleLanguage { op, values } => {
+                                                                let lbl = values.iter().map(|c| format!("{} subs", language_label(c))).collect::<Vec<_>>().join("/");
+                                                                (lbl, matches!(op, SetOp::NotIn), "background:rgba(245,158,11,.12);color:rgb(217,119,6);padding:1px 6px;border-radius:4px")
+                                                            }
+                                                            StreamRule::Bitrate { op, value } => {
+                                                                (format_bitrate_rule(*op, *value), false, "background:rgba(245,158,11,.12);color:rgb(217,119,6);padding:1px 6px;border-radius:4px")
+                                                            }
+                                                            StreamRule::Cached { value } => {
+                                                                ((if *value { "Cached" } else { "Not cached" }).to_string(), false, "background:rgba(16,185,129,.12);color:rgb(5,150,105);padding:1px 6px;border-radius:4px")
+                                                            }
+                                                            StreamRule::Addon { op, values } => {
+                                                                let known = addons.read();
+                                                                let lbl = values
+                                                                    .iter()
+                                                                    .map(|id| known.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_else(|| "Unknown".to_string()))
+                                                                    .collect::<Vec<_>>()
+                                                                    .join("/");
+                                                                (lbl, matches!(op, SetOp::NotIn), "background:rgba(59,130,246,.12);color:rgb(37,99,235);padding:1px 6px;border-radius:4px")
+                                                            }
                                                         };
                                                         let prefix = if is_excl { "NOT " } else { "" };
                                                         rsx! { span { style: "{color_style}", "{prefix}{label}" } }
@@ -509,7 +675,6 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                         {if group.filter.match_mode == FilterMatchMode::All { "AND" } else { "OR" }}
                                                     }
                                                 }
-                                                span { style: "color:var(--text-muted)", "priority {group.priority}" }
                                                 if !group.enabled {
                                                     span { style: "color:var(--error)", "disabled" }
                                                 }
@@ -517,9 +682,19 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                         }
                                         div { class: "shrink-0 px-3 py-[10px] flex items-center gap-2",
                                             button {
+                                                r#type: "button",
+                                                draggable: "false",
                                                 class: "btn btn-ghost",
                                                 style: "height:30px;font-size:.68rem;padding:0 10px",
-                                                onclick: move |_| {
+                                                onpointerdown: move |e| e.stop_propagation(),
+                                                onmousedown: move |e| e.stop_propagation(),
+                                                onmouseup: move |e| e.stop_propagation(),
+                                                ondragstart: move |e| {
+                                                    e.prevent_default();
+                                                    e.stop_propagation();
+                                                },
+                                                onclick: move |e| {
+                                                    e.stop_propagation();
                                                     edit_name.set(group.name.clone());
                                                     edit_match.set(group.filter.match_mode.clone());
                                                     edit_rules.set(group.filter.rules.clone());
@@ -531,14 +706,78 @@ pub fn StreamGroupsCard(app_state: AppState) -> Element {
                                                 "Edit"
                                             }
                                             button {
+                                                r#type: "button",
+                                                draggable: "false",
                                                 class: "btn btn-ghost",
                                                 style: "height:30px;font-size:.68rem;padding:0 10px;color:var(--error);border-color:var(--error)",
-                                                onclick: move |_| id_to_delete.set(Some(gid_del)),
+                                                onpointerdown: move |e| e.stop_propagation(),
+                                                onmousedown: move |e| e.stop_propagation(),
+                                                onmouseup: move |e| e.stop_propagation(),
+                                                ondragstart: move |e| {
+                                                    e.prevent_default();
+                                                    e.stop_propagation();
+                                                },
+                                                onclick: move |e| {
+                                                    e.stop_propagation();
+                                                    id_to_delete.set(Some(gid_del));
+                                                },
                                                 "Delete"
                                             }
                                         }
                                     }
                                 }
+                            })
+                            .collect();
+                        let client = app_state.clone();
+
+                        rsx! {
+                            DragAndDropList {
+                                key: "{list_key}",
+                                items,
+                                aria_label: "Stream groups",
+                                on_reorder: move |new_order: Vec<String>| {
+                                    let mut reordered_groups = groups.peek().clone();
+                                    reordered_groups.sort_by_key(|group| {
+                                        new_order.iter().position(|id| *id == group.id.to_string())
+                                    });
+                                    for (index, group) in reordered_groups.iter_mut().enumerate() {
+                                        group.priority = index as i64 * 10;
+                                    }
+                                    let reorder_updates: Vec<(Uuid, UpdateStreamGroupRequest)> =
+                                        reordered_groups
+                                            .iter()
+                                            .map(|group| {
+                                                (
+                                                    group.id,
+                                                    UpdateStreamGroupRequest {
+                                                        name: group.name.clone(),
+                                                        filter: group.filter.clone(),
+                                                        priority: group.priority,
+                                                        enabled: group.enabled,
+                                                        hidden: group.hidden,
+                                                    },
+                                                )
+                                            })
+                                            .collect();
+
+                                    groups.set(reordered_groups);
+                                    let client = client.clone();
+                                    spawn(async move {
+                                        for (id, payload) in reorder_updates {
+                                            if let Err(e) = client
+                                                .execute(UpdateStreamGroup { id, payload })
+                                                .await
+                                            {
+                                                error.set(Some(format!(
+                                                    "Failed to update stream group order: {e}"
+                                                )));
+                                                return;
+                                            }
+                                        }
+                                        let value = *preview_refresh.peek() + 1;
+                                        preview_refresh.set(value);
+                                    });
+                                },
                             }
                         }
                     }

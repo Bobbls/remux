@@ -1,4 +1,4 @@
-use remux_sdks::remux::TranscodeReasons;
+use remux_sdks::remux::{AudioCodec, TranscodeReasons, VideoCodec};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -95,6 +95,8 @@ impl HlsSegmentFile {
 pub struct TranscodeSession {
     pub audio_sample_rate: Option<u32>,
     pub id: String,
+    /// The user whose request created this transcode.
+    pub user_id: Uuid,
     pub item_id: Uuid,
     pub media_source_id: Uuid,
     pub output_dir: PathBuf,
@@ -111,9 +113,18 @@ pub struct TranscodeSession {
     /// of each request polling the filesystem every 250-500 ms.
     pub output_tx: Arc<watch::Sender<u64>>,
     pub created_at: Instant,
-    pub video_codec: String,
-    pub audio_codec: String,
+    pub video_codec: crate::playback::codec::CodecTarget,
+    pub audio_codec: crate::playback::codec::CodecTarget,
     pub audio_stream_index: Option<i32>,
+    /// Channel count the audio is re-encoded to (None when the audio is copied).
+    pub audio_channels: Option<u32>,
+    /// Stream index of the audio track the session actually maps, which is the
+    /// source's default when the client named none.
+    pub source_audio_index: Option<i32>,
+    /// The client takes HEVC copies in MPEG-TS segments rather than fMP4.
+    pub hevc_in_ts: bool,
+    /// See `TranscodeParams::input_is_hls`.
+    pub input_is_hls: bool,
     pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     pub segment_length: u32,
@@ -121,6 +132,9 @@ pub struct TranscodeSession {
     /// Kill channel and done notifier for the ffmpeg subprocess.
     pub kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
     pub wait_done: Arc<Notify>,
+    /// Set when the session is stopped, so ffmpeg is never (re)spawned
+    /// afterwards.
+    pub stopped: bool,
     /// Index of the last segment the client has requested (0-based).
     pub last_segment_index: Arc<AtomicU32>,
     /// Start offset of this transcode in seconds (from start_time_ticks).
@@ -162,6 +176,9 @@ pub struct TranscodeSession {
     pub source_video_codec: Option<String>,
     /// Codec name of the source audio stream (e.g. "eac3", "aac").
     pub source_audio_codec: Option<String>,
+    /// HEVC sample-entry tag (`hvc1`/`hev1`) resolved from the client's
+    /// DeviceProfile, used when stream-copying HEVC into fMP4.
+    pub hevc_copy_tag: Option<String>,
     /// Profile of the source video stream (e.g. "Main 10"), used to generate
     /// the correct HLS CODECS attribute string for HEVC.
     pub source_video_profile: Option<String>,
@@ -184,12 +201,13 @@ pub struct TranscodeSession {
 impl TranscodeSession {
     pub fn new(
         play_session_id: String,
+        user_id: Uuid,
         item_id: Uuid,
         media_source_id: Uuid,
         input_url: String,
         output_dir: PathBuf,
-        video_codec: String,
-        audio_codec: String,
+        video_codec: crate::playback::codec::CodecTarget,
+        audio_codec: crate::playback::codec::CodecTarget,
         audio_stream_index: Option<i32>,
         subtitle_stream_index: Option<i32>,
         burn_subtitle: bool,
@@ -201,6 +219,7 @@ impl TranscodeSession {
         is_live: bool,
         source_video_codec: Option<String>,
         source_audio_codec: Option<String>,
+        hevc_copy_tag: Option<String>,
         source_video_profile: Option<String>,
         source_video_level: Option<f64>,
         source_video_range_type: Option<remux_sdks::remux::VideoRangeType>,
@@ -216,6 +235,7 @@ impl TranscodeSession {
         Arc::new(tokio::sync::RwLock::new(Self {
             audio_sample_rate: None,
             id: play_session_id,
+            user_id,
             item_id,
             media_source_id,
             output_dir,
@@ -228,12 +248,17 @@ impl TranscodeSession {
             video_codec,
             audio_codec,
             audio_stream_index,
+            audio_channels: None,
+            source_audio_index: None,
+            hevc_in_ts: false,
+            input_is_hls: false,
             subtitle_stream_index,
             burn_subtitle,
             segment_length,
             transcode_reasons,
             kill_tx: None,
             wait_done: Arc::new(Notify::new()),
+            stopped: false,
             last_segment_index: Arc::new(AtomicU32::new(0)),
             start_time_secs: 0,
             requested_start_ticks: 0,
@@ -246,6 +271,7 @@ impl TranscodeSession {
             is_live,
             source_video_codec,
             source_audio_codec,
+            hevc_copy_tag,
             source_video_profile,
             source_video_level,
             source_video_range_type,
@@ -267,15 +293,20 @@ impl TranscodeSession {
             .join("main.m3u8")
     }
 
+    pub fn segment_container(&self) -> SegmentContainer {
+        SegmentContainer::for_codecs(
+            self.video_codec
+                .is_copy(),
+            self.source_video_codec
+                .as_deref(),
+            self.hevc_in_ts,
+        )
+    }
+
     /// Returns true if this session should use fragmented MP4 (fMP4) segments
-    /// rather than MPEG-TS. iOS Safari (and the HLS spec) require fMP4 for HEVC.
+    /// rather than MPEG-TS.
     pub fn use_fmp4(&self) -> bool {
-        self.video_codec == "copy"
-            && matches!(
-                self.source_video_codec
-                    .as_deref(),
-                Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1")
-            )
+        self.segment_container() == SegmentContainer::Fmp4
     }
 
     pub fn segment_path(&self, segment_id: &str) -> PathBuf {

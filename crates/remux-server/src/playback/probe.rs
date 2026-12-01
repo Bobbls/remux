@@ -158,7 +158,7 @@ pub(crate) struct StreamMeta<'a> {
     pub channel_layout: Option<&'a str>,
     pub width: Option<i64>,
     pub height: Option<i64>,
-    pub video_range: Option<&'a api::VideoRange>,
+    pub video_range_type: Option<&'a api::VideoRangeType>,
     pub is_default: bool,
     pub is_forced: bool,
     pub is_external: bool,
@@ -226,6 +226,24 @@ pub(crate) fn display_title_audio(m: &StreamMeta) -> Option<String> {
         None
     } else {
         Some(attrs.join(" - "))
+    }
+}
+
+/// Short dynamic-range label for a video version's title. SDR (and an
+/// unknown range) is left out, so only HDR versions carry a label.
+fn video_range_label(range: &api::VideoRangeType) -> Option<&'static str> {
+    match range {
+        api::VideoRangeType::Dovi
+        | api::VideoRangeType::DoviWithHdr10
+        | api::VideoRangeType::DoviWithHlg
+        | api::VideoRangeType::DoviWithSdr
+        | api::VideoRangeType::DoviWithEl
+        | api::VideoRangeType::DoviWithHdr10Plus
+        | api::VideoRangeType::DoviWithElHdr10Plus => Some("DV"),
+        api::VideoRangeType::Hdr10 => Some("HDR10"),
+        api::VideoRangeType::Hdr10Plus => Some("HDR10+"),
+        api::VideoRangeType::Hlg => Some("HLG"),
+        api::VideoRangeType::Sdr | api::VideoRangeType::Other => None,
     }
 }
 
@@ -319,6 +337,8 @@ struct FfprobeDisposition {
     #[serde(default)]
     hearing_impaired: i64,
     #[serde(default)]
+    original: i64,
+    #[serde(default)]
     attached_pic: i64,
 }
 
@@ -330,18 +350,25 @@ struct FfprobeStream {
     codec_tag_string: Option<String>,
     profile: Option<String>,
     level: Option<f64>,
+    refs: Option<i64>,
+    is_avc: Option<FfprobeBool>,
+    nal_length_size: Option<String>,
     width: Option<i64>,
     height: Option<i64>,
     bit_rate: Option<String>,
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     color_transfer: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
     channels: Option<i64>,
     channel_layout: Option<String>,
     sample_rate: Option<String>,
     bits_per_raw_sample: Option<String>,
     bits_per_sample: Option<i64>,
     time_base: Option<String>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
     #[serde(default)]
     tags: HashMap<String, String>,
     #[serde(default)]
@@ -501,7 +528,7 @@ fn apply_video_bitrate_fallback(
         .iter()
         .enumerate()
         .filter(|(_, s)| {
-            matches!(s.type_, Some(api::MediaStreamType::Video))
+            matches!(s.type_, api::MediaStreamType::Video)
                 && s.bit_rate
                     .is_none()
         })
@@ -514,13 +541,11 @@ fn apply_video_bitrate_fallback(
     // audioBitratesKnown check: all audio streams must have a known bitrate.
     let non_video: Vec<&api::MediaStream> = streams
         .iter()
-        .filter(|s| {
-            !matches!(s.type_, Some(api::MediaStreamType::Video)) && !s.is_external
-        })
+        .filter(|s| !matches!(s.type_, api::MediaStreamType::Video) && !s.is_external)
         .collect();
     let audio_all_known = non_video
         .iter()
-        .filter(|s| matches!(s.type_, Some(api::MediaStreamType::Audio)))
+        .filter(|s| matches!(s.type_, api::MediaStreamType::Audio))
         .all(|s| {
             s.bit_rate
                 .is_some()
@@ -540,10 +565,129 @@ fn apply_video_bitrate_fallback(
     }
 }
 
+/// Reduces an HTTP(S) URL to `scheme://host[:port]/…` for logs and errors:
+/// signed query tokens, credentials and path segments can all be secrets.
+/// Filesystem paths and other inputs pass through unchanged.
+pub(crate) fn redact_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            let host = parsed
+                .host_str()
+                .unwrap_or("");
+            match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}/…", parsed.scheme()),
+                None => format!("{}://{host}/…", parsed.scheme()),
+            }
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// [`redact_url`] for every HTTP(S) URL inside a command line or a line of
+/// tool output, e.g. ffmpeg's `Input #0, …, from 'http://…'`.
+pub(crate) fn redact_urls_in(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = ["http://", "https://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ','))
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        let shown = redact_url(url);
+        // An unparseable URL comes back as is; never let it through.
+        if shown == url {
+            out.push_str(
+                &url[..url
+                    .find("//")
+                    .map_or(0, |i| i + 2)],
+            );
+            out.push('…');
+        } else {
+            out.push_str(&shown);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Runs ffprobe to completion, killing the process once `deadline` passes so a
+/// hung source can't leave it running after the caller has given up.
+fn run_ffprobe(
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+) -> Result<std::process::Output> {
+    use std::{io::Read, process::Stdio};
+
+    let mut child = std::process::Command::new(crate::tools::ffprobe())
+        .args(args)
+        .hide_console()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("Failed to run ffprobe: {}", e))?;
+
+    fn drain<R: Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let stdout = drain(
+        child
+            .stdout
+            .take(),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take(),
+    );
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = stdout
+        .join()
+        .unwrap_or_default();
+    let stderr = stderr
+        .join()
+        .unwrap_or_default();
+    match status {
+        Some(status) => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        None => Err(anyhow!("ffprobe timed out")),
+    }
+}
+
 /// Probe a media URL with ffprobe and return a Jellyfin `MediaSourceInfo`
 /// alongside any chapter-derived `MediaSegments`.
 pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
-    debug!(url, "probing media");
+    probe_media_with(url, None, None)
+}
 
     let output = std::process::Command::new(ffprobe_bin())
         .args([
@@ -565,8 +709,8 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
         .status
         .success()
     {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("ffprobe failed for {}: {}", url, stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr).replace(url, &shown);
+        return Err(anyhow!("ffprobe failed for {}: {}", shown, stderr));
     }
 
     let probe: FfprobeOutput = serde_json::from_slice(&output.stdout)
@@ -614,8 +758,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
 
     let mut streams: Vec<api::MediaStream> = Vec::new();
     let mut video_idx: i64 = 0;
-    let mut audio_idx: i64 = 0;
-    let mut sub_idx: i64 = 0;
+    let mut attachments: Vec<api::MediaAttachment> = Vec::new();
 
     for s in &probe.streams {
         let codec_type = s
@@ -674,19 +817,35 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     .forced
                     != 0;
 
-                // Detect HDR type from color_transfer reported by ffprobe.
-                let (video_range, video_range_type) = match s
-                    .color_transfer
-                    .as_deref()
-                {
-                    Some("smpte2084") => {
-                        (api::VideoRange::Hdr, api::VideoRangeType::Hdr10)
-                    }
-                    Some("arib-std-b67") => {
-                        (api::VideoRange::Hdr, api::VideoRangeType::Hlg)
-                    }
-                    _ => (api::VideoRange::Sdr, api::VideoRangeType::Sdr),
+                // The range from the colour transfer and the Dolby Vision
+                // configuration, as Jellyfin names it.
+                let dolby_vision = s.dolby_vision();
+                let colour = api::MediaStream {
+                    type_: api::MediaStreamType::Video,
+                    codec_tag: s
+                        .codec_tag_string
+                        .clone(),
+                    color_transfer: s
+                        .color_transfer
+                        .clone(),
+                    color_space: s
+                        .color_space
+                        .clone(),
+                    color_primaries: s
+                        .color_primaries
+                        .clone(),
+                    dv_version_major: dolby_vision.and_then(|dv| dv.dv_version_major),
+                    dv_version_minor: dolby_vision.and_then(|dv| dv.dv_version_minor),
+                    dv_profile: dolby_vision.and_then(|dv| dv.dv_profile),
+                    dv_level: dolby_vision.and_then(|dv| dv.dv_level),
+                    rpu_present_flag: dolby_vision.and_then(|dv| dv.rpu_present_flag),
+                    el_present_flag: dolby_vision.and_then(|dv| dv.el_present_flag),
+                    bl_present_flag: dolby_vision.and_then(|dv| dv.bl_present_flag),
+                    dv_bl_signal_compatibility_id: dolby_vision
+                        .and_then(|dv| dv.dv_bl_signal_compatibility_id),
+                    ..Default::default()
                 };
+                let (video_range, video_range_type) = colour.video_color_range();
 
                 let meta = StreamMeta {
                     language,
@@ -702,7 +861,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     height: s
                         .height
                         .and_then(nonzero),
-                    video_range: Some(&video_range),
+                    video_range_type: Some(&video_range_type),
                     is_default,
                     is_forced,
                     is_external: false,
@@ -711,7 +870,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                 };
 
                 streams.push(api::MediaStream {
-                    type_: Some(api::MediaStreamType::Video),
+                    type_: api::MediaStreamType::Video,
                     index: s.index,
                     codec: Some(codec.clone()),
                     codec_tag: s
@@ -721,6 +880,12 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                         .profile
                         .clone(),
                     level: s.level,
+                    // ffprobe reports zero when the reference-frame count is
+                    // unknown. Jellyfin treats that as absent rather than as a
+                    // real value that could satisfy a device limit.
+                    ref_frames: s
+                        .refs
+                        .and_then(nonzero),
                     width: meta.width,
                     height: meta.height,
                     bit_rate: bitrate,
@@ -730,9 +895,16 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     real_frame_rate: fps
                         .map(|f| f as f32)
                         .and_then(nonzero),
-                    is_default: Some(is_default),
+                    is_default: is_default,
                     is_forced,
-                    is_avc: Some(false),
+                    is_avc: s
+                        .is_avc
+                        .as_ref()
+                        .and_then(FfprobeBool::value),
+                    nal_length_size: s
+                        .nal_length_size
+                        .clone(),
+                    rotation: s.rotation(),
                     time_base: Some("1/1000".to_string()),
                     audio_spatial_format: Some("None".to_string()),
                     video_range: Some(video_range),
@@ -820,7 +992,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     channel_layout,
                     width: None,
                     height: None,
-                    video_range: None,
+                    video_range_type: None,
                     is_default,
                     is_forced,
                     is_external: false,
@@ -829,7 +1001,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                 };
 
                 streams.push(api::MediaStream {
-                    type_: Some(api::MediaStreamType::Audio),
+                    type_: api::MediaStreamType::Audio,
                     index: s.index,
                     codec: Some(codec.clone()),
                     channels,
@@ -844,6 +1016,10 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     ),
                     is_default: Some(is_default),
                     is_forced,
+                    is_original: s
+                        .disposition
+                        .original
+                        != 0,
                     is_avc: Some(false),
                     time_base,
                     video_range: Some(api::VideoRange::Unknown),
@@ -856,7 +1032,6 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     title,
                     ..Default::default()
                 });
-                audio_idx += 1;
             }
             "subtitle" => {
                 let raw_codec = s
@@ -885,14 +1060,24 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     .disposition
                     .default
                     != 0;
+                // The title itself stays unread (see above); it only adds the
+                // forced and hearing-impaired flags a release names there but
+                // left unset.
+                let title = s
+                    .tags
+                    .get("title")
+                    .map(String::as_str);
                 let is_forced = s
                     .disposition
                     .forced
-                    != 0;
+                    != 0
+                    || title.is_some_and(api::MediaStream::title_marks_forced);
                 let is_hearing_impaired = s
                     .disposition
                     .hearing_impaired
-                    != 0;
+                    != 0
+                    || title
+                        .is_some_and(api::MediaStream::title_marks_hearing_impaired);
 
                 let meta = StreamMeta {
                     language,
@@ -902,7 +1087,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                     channel_layout: None,
                     width: None,
                     height: None,
-                    video_range: None,
+                    video_range_type: None,
                     is_default,
                     is_forced,
                     is_external: false,
@@ -911,12 +1096,16 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                 };
 
                 let mut stream = api::MediaStream {
-                    type_: Some(api::MediaStreamType::Subtitle),
+                    type_: api::MediaStreamType::Subtitle,
                     index: s.index,
                     codec: Some(codec.clone()),
-                    is_default: Some(is_default),
+                    is_default: is_default,
                     is_forced,
                     is_hearing_impaired,
+                    is_original: s
+                        .disposition
+                        .original
+                        != 0,
                     is_avc: Some(false),
                     time_base: Some("1/1000".to_string()),
                     video_range: Some(api::VideoRange::Unknown),
@@ -936,7 +1125,30 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                 };
                 stream.is_text_subtitle_stream = stream.is_text_subtitle_stream();
                 streams.push(stream);
-                sub_idx += 1;
+            }
+            "attachment" => {
+                attachments.push(api::MediaAttachment {
+                    index: s.index,
+                    codec: s
+                        .codec_name
+                        .clone(),
+                    codec_tag: s
+                        .codec_tag_string
+                        .clone(),
+                    file_name: s
+                        .tags
+                        .get("filename")
+                        .cloned(),
+                    mime_type: s
+                        .tags
+                        .get("mimetype")
+                        .cloned(),
+                    comment: s
+                        .tags
+                        .get("comment")
+                        .cloned(),
+                    ..Default::default()
+                });
             }
             _ => {}
         }
@@ -960,6 +1172,7 @@ pub fn probe_media(url: &str) -> Result<(api::MediaSourceInfo, MediaSegments)> {
                 .any(|s| matches!(s.type_, Some(api::MediaStreamType::Video)))
                 .then_some(api::VideoType::VideoFile),
             media_streams: streams,
+            media_attachments: Some(attachments),
             container,
             run_time_ticks,
             bitrate: overall_bitrate,
@@ -1026,8 +1239,30 @@ pub(crate) async fn probe_stream(
         return Ok((api::MediaSourceInfo::from(stream.clone()), stream.clone()));
     }
     if skip_probe {
-        return Ok((api::MediaSourceInfo::from(stream.clone()), stream.clone()));
+        let mut info = api::MediaSourceInfo::from(stream.clone());
+        // No real probe (RemuxDB miss, and this candidate isn't the one that
+        // gets an actual ffprobe) — best-effort fill from the release filename
+        // so ranking/display aren't comparing against a blank slate. Tagged
+        // FilenameGuess by `apply_filename_guess`, so it never counts as a
+        // completed probe (see `is_reusable_probe_cache` above).
+        if apply_filename_guess(&mut info, stream) {
+            let persisted = crate::conversions::filename_guess_persist_payload(&info);
+            if let Err(e) = db::Media::save_probe_data(db, &stream.id, &persisted).await
+            {
+                warn!(id = %stream.id, error = %e, "failed to persist filename-guessed probe data");
+            }
+        }
+        return Ok((info, stream.clone(), ProbeOutcome::Cached));
     }
+    // A reusable probe of another file still beats failing playback.
+    let can_fallback_to_stale = stream
+        .probe_data
+        .as_ref()
+        .is_some_and(|cached| {
+            can_fallback_to_stale_probe_cache(cached)
+                || (is_reusable_probe_cache(cached)
+                    && !reuses_cached_probe(stream, cached, store))
+        });
     if let Some(cached) = &stream.probe_data {
         let expected_tag = stream_probe_cache_tag(stream);
         // A probe carrying any playable stream is valid. Judging audio-only
@@ -1053,7 +1288,7 @@ pub(crate) async fn probe_stream(
             "probe cache stale (source changed or no playable stream), re-probing"
         );
     }
-    probe_with_fallback(
+    let result = probe_with_fallback(
         stream.clone(),
         url_opt,
         timeout_secs,
@@ -1063,9 +1298,44 @@ pub(crate) async fn probe_stream(
         restrict_resolution,
         port,
         db,
-        |url| probe_media(&url),
+        move |url, headers| {
+            probe_media_with(
+                &url,
+                headers.as_deref(),
+                Some(std::time::Duration::from_secs(timeout_secs)),
+            )
+        },
     )
-    .await
+    .await;
+
+    if let Ok((probed, effective)) = &result
+        && effective
+            .stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_other_file(probed.size))
+    {
+        info!(
+            id = %effective.id,
+            listed_size = ?effective.stream_info.as_ref().and_then(|si| si.size),
+            probed_size = ?probed.size,
+            "probed file is not the listed release"
+        );
+        store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
+    }
+    match result {
+        Ok((info, effective)) => Ok((info, effective, ProbeOutcome::Probed)),
+        Err(error) if can_fallback_to_stale => {
+            warn!(
+                id = %stream.id,
+                error = ?error,
+                "probe refresh failed, falling back to stale cached metadata"
+            );
+            let mut info = api::MediaSourceInfo::from(stream.clone());
+            apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+            Ok((info, stream.clone(), ProbeOutcome::Cached))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn select_candidates(
@@ -1142,6 +1412,7 @@ async fn probe_with_fallback<F>(
 where
     F: Fn(
             String,
+            Option<String>,
         )
             -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
         + Clone
@@ -1191,11 +1462,20 @@ where
             info!(
                 failed_id = %primary.id,
                 next_id = %stream.id,
-                next_url = %url,
+                next_url = %redact_url(&url),
                 "probe failed, trying next matching stream"
             );
         }
         let url2 = url.clone();
+        // Headers belong to the stream being probed, not to the one that
+        // started the cascade: a fallback candidate may need different ones.
+        let headers = stream
+            .stream_info
+            .as_ref()
+            .and_then(|si| {
+                si.descriptor
+                    .request_headers_string()
+            });
         let stream2 = stream.clone();
         let db2 = db.clone();
         let f = probe_fn.clone();
@@ -1249,10 +1529,12 @@ where
                 // relative to the known metadata runtime (or absolutely < 3 min
                 // when unknown) — these are typically error/copyright-strike
                 // placeholder videos, not real content. Skip for audio-only
-                // streams since short songs are legitimate.
-                if probed
-                    .video_stream()
-                    .is_some()
+                // streams since short songs are legitimate, and for trailers,
+                // which are short by nature.
+                if stream.kind != db::MediaKind::Trailer
+                    && probed
+                        .video_stream()
+                        .is_some()
                     && let Some(probed_ticks) = probed.run_time_ticks
                 {
                     let max_threshold = 5_i64
@@ -1270,7 +1552,7 @@ where
                     if probed_ticks < threshold_ticks {
                         warn!(
                             id = %stream.id,
-                            url = %url,
+                            url = %redact_url(&url),
                             probed_ticks,
                             threshold_ticks,
                             known_runtime_secs = ?stream.runtime,
@@ -1301,7 +1583,7 @@ where
                 }
                 if is_retry {
                     info!(
-                        fallback_url = %url,
+                        fallback_url = %redact_url(&url),
                         attempt = attempts,
                         "probe succeeded on fallback stream"
                     );
@@ -1309,10 +1591,13 @@ where
                 return Ok((probed, stream));
             }
             Ok(Ok(Err(e))) => {
-                warn!(url = %url, error = %e, "probe failed");
+                warn!(url = %redact_url(&url), error = %e, "probe failed");
+                if !is_retry {
+                    primary_error = Some(e);
+                }
             }
             Ok(Err(e)) => {
-                warn!(url = %url, error = %e, "probe task panicked");
+                warn!(url = %redact_url(&url), error = %e, "probe task panicked");
             }
             Err(_) => {
                 warn!(url = %url, timeout = timeout_secs, "probe timed out");
@@ -1320,10 +1605,14 @@ where
         }
     }
 
-    Err(anyhow!(
+    let failed = format!(
         "all probe attempts failed for '{}' (tried {attempts} of {total_available} streams)",
         primary.full_title()
-    ))
+    );
+    Err(match primary_error {
+        Some(error) => error.context(failed),
+        None => anyhow!(failed),
+    })
     .context_internal("stream probe failed — no usable streams found")
 }
 
@@ -1414,7 +1703,7 @@ mod probe_tests {
         Ok((
             api::MediaSourceInfo {
                 media_streams: vec![MediaStream {
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -1425,12 +1714,15 @@ mod probe_tests {
 
     fn queued_probe(
         results: Vec<anyhow::Result<(api::MediaSourceInfo, MediaSegments)>>,
-    ) -> impl Fn(String) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
+    ) -> impl Fn(
+        String,
+        Option<String>,
+    ) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
     + Clone
     + Send
     + 'static {
         let q = Arc::new(Mutex::new(VecDeque::from(results)));
-        move |_url: String| {
+        move |_url: String, _headers: Option<String>| {
             q.lock()
                 .unwrap()
                 .pop_front()
@@ -1563,6 +1855,82 @@ mod probe_tests {
         );
     }
 
+    /// The headers sent to ffprobe are the probed stream's own. A fallback
+    /// candidate can need different ones from the stream that started the
+    /// cascade, so the headers are resolved inside the loop, not captured.
+    #[tokio::test]
+    async fn probe_passes_the_probed_streams_request_headers() {
+        let db = test_db().await;
+        let mut primary = http_media("http://a.example.com");
+        primary
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::Http {
+            url: "http://a.example.com".to_string(),
+            request_headers: [("X-Test".to_string(), "1".to_string())].into(),
+            response_headers: Default::default(),
+        };
+        let all = vec![primary.clone()];
+        let seen: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let seen2 = seen.clone();
+        let result = probe_with_fallback(
+            primary,
+            Some("http://a.example.com".to_string()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            3000,
+            &db,
+            move |_url, headers| {
+                *seen2
+                    .lock()
+                    .unwrap() = Some(headers);
+                video_probe()
+            },
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .clone(),
+            Some(Some("X-Test: 1\r\n".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn uncached_p2p_source_follows_the_normal_probe_flow() {
+        let db = test_db().await;
+        let primary = p2p_media();
+        let primary_id = primary.id;
+        let all = vec![primary.clone()];
+
+        let result = probe_with_fallback(
+            primary,
+            Some("http://127.0.0.1:3000/stream/torrent".to_string()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![video_probe()]),
+        )
+        .await;
+
+        let (probed, effective) = result.unwrap();
+        assert!(
+            probed
+                .video_stream()
+                .is_some()
+        );
+        assert_eq!(effective.id, primary_id);
+    }
+
     #[tokio::test]
     async fn primary_fails_fallback_succeeds() {
         let db = test_db().await;
@@ -1625,7 +1993,7 @@ mod probe_tests {
             api::MediaSourceInfo {
                 run_time_ticks: Some(short_ticks),
                 media_streams: vec![MediaStream {
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -1654,6 +2022,43 @@ mod probe_tests {
             effective.id, fallback_id,
             "short primary skipped — effective stream must be the fallback"
         );
+    }
+
+    /// A trailer is short by nature, so its length doesn't mark it as a
+    /// placeholder: a 2-minute trailer plays.
+    #[tokio::test]
+    async fn a_short_trailer_is_not_rejected() {
+        let db = test_db().await;
+        let short_probe = Ok((
+            api::MediaSourceInfo {
+                run_time_ticks: Some(120_i64 * 10_000_000),
+                media_streams: vec![MediaStream {
+                    type_: MediaStreamType::Video,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            MediaSegments::default(),
+        ));
+        let mut trailer = http_media("http://a.example.com");
+        trailer.kind = db::MediaKind::Trailer;
+        let trailer_id = trailer.id;
+        let all = vec![trailer.clone()];
+        let (_, effective) = probe_with_fallback(
+            trailer,
+            Some("http://a.example.com".to_string()),
+            10,
+            true,
+            5,
+            &all,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![short_probe]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effective.id, trailer_id);
     }
 
     #[tokio::test]
@@ -1891,5 +2296,97 @@ mod probe_tests {
                 sibling.id
             );
         }
+    }
+
+    #[test]
+    fn probe_of_another_file_is_reused_only_while_marked() {
+        let store = remux_utils::Store::new(16);
+        let mut stream = http_media("http://a.example.com");
+        stream
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .size = Some(12_811_223_977);
+        let (mut cached, _) = video_probe().unwrap();
+        cached.size = Some(8_657_935_338);
+        // Not a cache hit: a re-probe may find the listed file, new to RemuxDB.
+        assert!(!reuses_cached_probe(&stream, &cached, &store));
+        store.save(mismatched_probe_key(&stream), (), MISMATCHED_PROBE_TTL);
+        assert!(reuses_cached_probe(&stream, &cached, &store));
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn probe_of_a_hung_source_is_killed_at_the_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/video.mkv",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        let started = std::time::Instant::now();
+        let result =
+            probe_media_with(&url, None, Some(std::time::Duration::from_millis(700)));
+        let err = result
+            .unwrap_err()
+            .to_string();
+        if err.contains("Failed to run ffprobe") {
+            eprintln!("ffprobe unavailable, skipping");
+            return;
+        }
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::{redact_url, redact_urls_in};
+
+    #[test]
+    fn http_urls_lose_credentials_path_and_query() {
+        assert_eq!(
+            redact_url("https://user:pw@cdn.example:8443/dl/abc123/f.mkv?token=s3cret"),
+            "https://cdn.example:8443/…"
+        );
+        assert_eq!(redact_url("http://host/a.mkv"), "http://host/…");
+    }
+
+    #[test]
+    fn urls_inside_tool_output_are_redacted() {
+        assert_eq!(
+            redact_urls_in(
+                "Input #0, matroska, from 'http://127.0.0.1:3000/stream/abc?token=s3cret':"
+            ),
+            "Input #0, matroska, from 'http://127.0.0.1:3000/…':"
+        );
+        assert_eq!(
+            redact_urls_in("-i https://cdn/x.mkv?sig=1 -c:v copy"),
+            "-i https://cdn/… -c:v copy"
+        );
+        assert_eq!(redact_urls_in("http://[bad/s3cret"), "http://…");
+    }
+
+    #[test]
+    fn filesystem_paths_pass_through() {
+        assert_eq!(redact_url("/media/Movies/a.mkv"), "/media/Movies/a.mkv");
+    }
+
+    #[test]
+    fn failure_error_does_not_contain_the_url() {
+        let url = "http://127.0.0.1:1/secret-path/f.mkv?token=s3cret";
+        let err =
+            super::probe_media_with(url, None, Some(std::time::Duration::from_secs(5)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            !err.contains("s3cret") && !err.contains("secret-path"),
+            "{err}"
+        );
     }
 }

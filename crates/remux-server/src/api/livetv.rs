@@ -1,4 +1,4 @@
-use crate::{OptionExt, ResultExt};
+use crate::OptionExt;
 use axum::{
     Json,
     extract::{Path, State},
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, api, db,
-    db::auth::{AdminSession, AuthSession},
+    db::auth::{AdminSession, AuthSession, TargetUser},
 };
 
 // --------------------------------------------------------------------------
@@ -111,14 +111,16 @@ pub async fn livetv_guide_info(
 pub struct GetChannelsQuery {
     pub start_index: Option<u32>,
     pub limit: Option<u32>,
+    pub is_favorite: Option<bool>,
 }
 
 #[get("/livetv/channels")]
 pub async fn livetv_channels(
     State(state): State<AppState>,
-    _session: AuthSession,
+    TargetUser(user): TargetUser,
     Query(q): Query<GetChannelsQuery>,
 ) -> Result<impl IntoResponse> {
+    let user_id = user.id;
     let result = db::Media::get_by_filter(
         &state
             .ctx
@@ -129,7 +131,16 @@ pub async fn livetv_channels(
             limit: q.limit,
             offset: q.start_index,
             total_count: true,
-            ..Default::default()
+            include_user_state: true,
+            user_id: Some(user_id),
+            user_state: q
+                .is_favorite
+                .map(|favorite| db::UserMediaStateFilter {
+                    user_id: Some(user_id),
+                    favorite: Some(favorite),
+                    ..Default::default()
+                }),
+            ..db::user_policy_filter(&user).unwrap_or_default()
         },
     )
     .await?;
@@ -137,7 +148,7 @@ pub async fn livetv_channels(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -155,7 +166,7 @@ pub async fn livetv_channels(
 #[get("/livetv/channels/{channel_id}")]
 pub async fn livetv_channel(
     State(state): State<AppState>,
-    _session: AuthSession,
+    TargetUser(user): TargetUser,
     Path(channel_id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
     let media = db::Media::get_by_id(
@@ -166,7 +177,31 @@ pub async fn livetv_channel(
     )
     .await?
     .context_not_found("channel not found")?;
-    Ok(Json(api::db_media_to_item(media, false)))
+    // A channel the user's policy hides is not found, as on `/Items/{id}`.
+    let hidden = media
+        .is_hidden_by_policy(
+            &state
+                .ctx
+                .db,
+            &user,
+        )
+        .await?;
+    let mut media = Some(media)
+        .filter(|_| !hidden)
+        .context_not_found("channel not found")?;
+    media
+        .user_state(
+            &state
+                .ctx
+                .db,
+            &user,
+        )
+        .await?;
+    Ok(Json(api::db_media_to_item(
+        media,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 // --------------------------------------------------------------------------
@@ -238,7 +273,7 @@ pub async fn livetv_programs_recommended(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: dtos.len() as i64,
@@ -354,6 +389,10 @@ pub async fn livetv_programs(
         } else {
             Some(program_kinds)
         },
+        // Jellyfin defaults guide queries to StartDate ascending when clients
+        // do not request an explicit order.
+        sort_by: vec![api::ItemSortBy::StartDate],
+        sort_order: vec![api::SortOrder::Ascending],
         user_id: Some(
             session
                 .user
@@ -398,7 +437,7 @@ pub async fn livetv_programs(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -459,6 +498,9 @@ pub async fn livetv_programs_post(
             .max_start_date
             .as_deref()
             .and_then(parse_dt),
+        // Match Jellyfin's default guide ordering for the POST variant too.
+        sort_by: vec![api::ItemSortBy::StartDate],
+        sort_order: vec![api::SortOrder::Ascending],
         user_id: Some(
             session
                 .user
@@ -511,7 +553,7 @@ pub async fn livetv_programs_post(
     let dtos: Vec<_> = result
         .records
         .into_iter()
-        .map(|m| api::db_media_to_item(m, false))
+        .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
         .collect();
     Ok(Json(api::QueryResult {
         total_record_count: result.total_count as i64,
@@ -716,7 +758,11 @@ pub async fn livetv_program(
         &mut records,
     )
     .await;
-    Ok(Json(api::db_media_to_item(records.remove(0), false)))
+    Ok(Json(api::db_media_to_item(
+        records.remove(0),
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 // --------------------------------------------------------------------------
@@ -1064,13 +1110,13 @@ pub async fn remux_patch_channel(
     Json(body): Json<PatchChannelBody>,
 ) -> Result<impl IntoResponse> {
     // Build a targeted UPDATE — only touch what was provided.
-    // We always update updated_at.
+    // An empty custom_name clears it. We always update updated_at.
     sqlx::query(
         r#"
         UPDATE media SET
             enabled    = COALESCE($1, enabled),
             sort_order = COALESCE($2, sort_order),
-            custom_name = $3,
+            custom_name = CASE WHEN $3 IS NULL THEN custom_name ELSE NULLIF($3, '') END,
             updated_at = datetime('now')
         WHERE id = $4 AND kind = 'tv_channel'
         "#,
@@ -1151,5 +1197,613 @@ fn channel_to_editor_dto(m: &db::Media) -> ChannelEditorDto {
         country: m
             .country
             .clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::header::HeaderValue;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, SetOp,
+    };
+    use uuid::Uuid;
+
+    use crate::{
+        db,
+        integration_test::{AUTH_HEADER, auth_header_with_token, authenticated_server},
+    };
+
+    async fn insert_channel(
+        db: &sqlx::SqlitePool,
+        title: &str,
+        number: i64,
+    ) -> db::Media {
+        let mut channel = db::Media {
+            title: title.to_string(),
+            kind: db::MediaKind::TvChannel,
+            channel_number: Some(number),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "https://example.com/live.m3u8",
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        channel
+    }
+
+    async fn insert_favorite(
+        db: &sqlx::SqlitePool,
+        user_id: Uuid,
+        media_id: Uuid,
+        favorite: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, favorite) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(user_id)
+        .bind(media_id)
+        .bind(favorite)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    fn names(body: &serde_json::Value) -> Vec<String> {
+        body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item["Name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Five channels in number order: the requesting user has favorited the
+    /// first and third and cleared the fifth, another user favorited the second.
+    #[tokio::test]
+    async fn channel_routes_report_and_filter_favorites() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: &str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+
+        let user_id = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let other_user = Uuid::new_v4();
+
+        let first = insert_channel(db, "Test Channel A", 1).await;
+        let second = insert_channel(db, "Test Channel B", 2).await;
+        let third = insert_channel(db, "Test Channel C", 3).await;
+        insert_channel(db, "Test Channel D", 4).await;
+        let fifth = insert_channel(db, "Test Channel E", 5).await;
+        insert_favorite(db, user_id, first.id, true).await;
+        insert_favorite(db, user_id, third.id, true).await;
+        insert_favorite(db, user_id, fifth.id, false).await;
+        insert_favorite(db, other_user, second.id, true).await;
+
+        // The list: every channel, each with this user's favorite flag.
+        let all: serde_json::Value = get("/livetv/channels")
+            .await
+            .json();
+        assert_eq!(all["TotalRecordCount"], 5);
+        let flags: Vec<(String, bool)> = all["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    item["UserData"]["IsFavorite"]
+                        .as_bool()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("Test Channel A".to_string(), true),
+                ("Test Channel B".to_string(), false),
+                ("Test Channel C".to_string(), true),
+                ("Test Channel D".to_string(), false),
+                ("Test Channel E".to_string(), false),
+            ]
+        );
+
+        // The single channel: true for this user's favorite, false for one
+        // only another user has favorited.
+        let one: serde_json::Value = get(&format!("/livetv/channels/{}", first.id))
+            .await
+            .json();
+        assert_eq!(one["UserData"]["IsFavorite"], true);
+        let two: serde_json::Value = get(&format!("/livetv/channels/{}", second.id))
+            .await
+            .json();
+        assert_eq!(two["UserData"]["IsFavorite"], false);
+
+        // Favorites only, paged: the count is of the favorites.
+        let page: serde_json::Value =
+            get("/livetv/channels?IsFavorite=true&StartIndex=0&Limit=1")
+                .await
+                .json();
+        assert_eq!(page["TotalRecordCount"], 2);
+        assert_eq!(names(&page), vec!["Test Channel A"]);
+        let page: serde_json::Value =
+            get("/livetv/channels?IsFavorite=true&StartIndex=1&Limit=1")
+                .await
+                .json();
+        assert_eq!(page["TotalRecordCount"], 2);
+        assert_eq!(page["StartIndex"], 1);
+        assert_eq!(names(&page), vec!["Test Channel C"]);
+
+        // The others, including untouched and cleared channels.
+        let page: serde_json::Value =
+            get("/livetv/channels?isFavorite=false&startIndex=1&limit=5")
+                .await
+                .json();
+        assert_eq!(page["TotalRecordCount"], 3);
+        assert_eq!(names(&page), vec!["Test Channel D", "Test Channel E"]);
+        let others: serde_json::Value = get("/livetv/channels?IsFavorite=false")
+            .await
+            .json();
+        assert_eq!(
+            names(&others),
+            vec!["Test Channel B", "Test Channel D", "Test Channel E"]
+        );
+    }
+
+    fn flags(body: &serde_json::Value) -> Vec<(String, bool)> {
+        body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    item["UserData"]["IsFavorite"]
+                        .as_bool()
+                        .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// The admin "test" has favorited the first channel, a regular user the
+    /// second. `userId` picks whose flags are reported and filtered on, with
+    /// the same rule as a single item (`GET /Items/{id}`).
+    #[tokio::test]
+    async fn channel_routes_answer_for_the_user_named_by_user_id() {
+        let (server, guard, admin_token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let get = |path: &str, token: &str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
+                )
+        };
+
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&admin_token)).unwrap(),
+            )
+            .json(&serde_json::json!({ "Name": "regular", "Password": "pw" }))
+            .await;
+        let login: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "regular", "Pw": "pw" }))
+            .await
+            .json();
+        let user_token = login["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let admin_id = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let user_id = db::User::get_by_username(db, "regular")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+
+        let first = insert_channel(db, "Test Channel A", 1).await;
+        let second = insert_channel(db, "Test Channel B", 2).await;
+        insert_channel(db, "Test Channel C", 3).await;
+        insert_favorite(db, admin_id, first.id, true).await;
+        insert_favorite(db, user_id, second.id, true).await;
+
+        // Naming yourself is the same as naming no one.
+        for (path, sep) in [
+            ("/livetv/channels?IsFavorite=true".to_string(), '&'),
+            (format!("/livetv/channels/{}", second.id), '?'),
+        ] {
+            let plain: serde_json::Value = get(&path, &user_token)
+                .await
+                .json();
+            let named: serde_json::Value =
+                get(&format!("{path}{sep}userId={user_id}"), &user_token)
+                    .await
+                    .json();
+            assert_eq!(plain, named, "{path}");
+        }
+
+        // An admin naming another user gets that user's flags and favorites.
+        let all: serde_json::Value =
+            get(&format!("/livetv/channels?userId={user_id}"), &admin_token)
+                .await
+                .json();
+        assert_eq!(
+            flags(&all),
+            vec![
+                ("Test Channel A".to_string(), false),
+                ("Test Channel B".to_string(), true),
+                ("Test Channel C".to_string(), false),
+            ]
+        );
+        let favorites: serde_json::Value = get(
+            &format!("/livetv/channels?IsFavorite=true&userId={user_id}"),
+            &admin_token,
+        )
+        .await
+        .json();
+        assert_eq!(favorites["TotalRecordCount"], 1);
+        assert_eq!(names(&favorites), vec!["Test Channel B"]);
+        let one: serde_json::Value = get(
+            &format!("/livetv/channels/{}?userId={user_id}", first.id),
+            &admin_token,
+        )
+        .await
+        .json();
+        assert_eq!(one["UserData"]["IsFavorite"], false);
+        let two: serde_json::Value = get(
+            &format!("/livetv/channels/{}?userId={user_id}", second.id),
+            &admin_token,
+        )
+        .await
+        .json();
+        assert_eq!(two["UserData"]["IsFavorite"], true);
+
+        // A regular user naming someone else is turned away as on `GET /Items/{id}`.
+        let items = get(
+            &format!("/items/{}?userId={admin_id}", first.id),
+            &user_token,
+        )
+        .expect_failure()
+        .await;
+        assert_eq!(items.status_code(), http::StatusCode::FORBIDDEN);
+        for path in [
+            format!("/livetv/channels?userId={admin_id}"),
+            format!("/livetv/channels?IsFavorite=true&userId={admin_id}"),
+            format!("/livetv/channels/{}?userId={admin_id}", first.id),
+        ] {
+            let resp = get(&path, &user_token)
+                .expect_failure()
+                .await;
+            assert_eq!(resp.status_code(), items.status_code(), "{path}");
+        }
+    }
+
+    /// The channel list, a single channel and `/Items/{id}` follow the user's
+    /// blocked and allowed tags and filter rules, like `/Items`, and a hidden
+    /// channel doesn't play. A rating limit hides no channel: channels are
+    /// unrated.
+    #[tokio::test]
+    async fn channel_routes_apply_the_users_policy() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: String| {
+            server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+
+        let kids = insert_channel(db, "Kids", 1).await;
+        let adult = insert_channel(db, "Adult", 2).await;
+        let plain = insert_channel(db, "Plain", 3).await;
+        for (channel, tag) in [(&kids, "kids"), (&adult, "adult")] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?1, ?2)")
+                .bind(channel.id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        let (get, ids) = (&get, [kids.id, adult.id, plain.id]);
+        // The listed names, and which of the three channels open by id.
+        let check = |listed: &'static [&'static str], opens: [bool; 3]| async move {
+            let body: serde_json::Value = get("/livetv/channels".to_string())
+                .await
+                .json();
+            assert_eq!(names(&body), listed);
+            assert_eq!(body["TotalRecordCount"], listed.len());
+            for (id, visible) in ids
+                .into_iter()
+                .zip(opens)
+            {
+                if visible {
+                    for path in
+                        [format!("/livetv/channels/{id}"), format!("/items/{id}")]
+                    {
+                        get(path)
+                            .await
+                            .assert_status_ok();
+                    }
+                } else {
+                    for path in [
+                        format!("/livetv/channels/{id}"),
+                        format!("/items/{id}"),
+                        format!("/items/{id}/playbackinfo"),
+                    ] {
+                        get(path)
+                            .expect_failure()
+                            .await
+                            .assert_status(http::StatusCode::NOT_FOUND);
+                    }
+                }
+            }
+        };
+
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
+        set_policy(|p| p.allowed_tags = vec!["kids".to_string()]).await;
+        check(&["Kids"], [true, false, false]).await;
+
+        set_policy(|p| {
+            p.filter_rules = Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::IsNot,
+                        values: vec!["adult".to_string()],
+                    }],
+                }],
+            })
+        })
+        .await;
+        check(&["Kids", "Plain"], [true, false, true]).await;
+
+        set_policy(|p| p.max_parental_rating = Some(12)).await;
+        check(&["Kids", "Adult", "Plain"], [true, true, true]).await;
+    }
+
+    /// A rating limit leaves channels alone: they are unrated, so a
+    /// rating-limited user still lists, opens and plays them.
+    #[tokio::test]
+    async fn a_rating_limited_user_can_play_a_channel() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let mut channel = crate::integration_test::insert_test_source_of_kind(
+            &guard.0,
+            db::MediaKind::TvChannel,
+        )
+        .await;
+        channel.enabled = true;
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let mut user = db::User::get_by_username(db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        user.policy = Some(sqlx::types::Json(crate::api::UserPolicy {
+            max_parental_rating: Some(12),
+            ..Default::default()
+        }));
+        user.save(db)
+            .await
+            .unwrap();
+        let header = HeaderValue::from_str(&auth).unwrap();
+
+        let body: serde_json::Value = server
+            .get("/livetv/channels")
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .await
+            .json();
+        assert_eq!(body["TotalRecordCount"], 1);
+        server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(http::header::AUTHORIZATION, header.clone())
+            .json(&serde_json::json!({ "MaxStreamingBitrate": 1_000_000 }))
+            .await
+            .assert_status_ok();
+        server
+            .get(&format!("/items/{}", channel.id))
+            .add_header(http::header::AUTHORIZATION, header)
+            .await
+            .assert_status_ok();
+    }
+
+    /// The dashboard sends every field of the patch, `null` for the ones it
+    /// doesn't change: toggling a channel must keep its custom name.
+    #[tokio::test]
+    async fn channel_patch_keeps_the_custom_name_it_was_not_given() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let channel = insert_channel(db, "Test Channel A", 1).await;
+        let path = format!("/remux/iptv/channels/{}", channel.id);
+        let custom_name = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT custom_name FROM media WHERE id = ?",
+            )
+            .bind(channel.id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+        };
+        let patch = |body: serde_json::Value| {
+            server
+                .patch(&path)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&body)
+        };
+
+        patch(serde_json::json!({ "custom_name": "My Channel" }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            custom_name()
+                .await
+                .as_deref(),
+            Some("My Channel")
+        );
+
+        patch(serde_json::json!({ "enabled": false, "sort_order": null, "custom_name": null }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            custom_name()
+                .await
+                .as_deref(),
+            Some("My Channel")
+        );
+
+        patch(serde_json::json!({ "sort_order": 3 }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            custom_name()
+                .await
+                .as_deref(),
+            Some("My Channel")
+        );
+
+        patch(serde_json::json!({ "custom_name": "" }))
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        assert_eq!(custom_name().await, None);
+    }
+
+    /// A channel's IPTV group is one of its tags: `Tags=` finds the channel
+    /// by it, and the parental blocked/allowed tags see it, matched
+    /// case-insensitively like stored tags.
+    #[tokio::test]
+    async fn a_channels_iptv_group_counts_as_a_tag() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let get = |path: &str| {
+            server
+                .get(path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+        for (number, group) in [(1, Some("News")), (2, Some("Adult")), (3, None)] {
+            let mut channel =
+                insert_channel(db, &format!("Channel {number}"), number).await;
+            channel
+                .external_ids
+                .iptv_group = group.map(str::to_owned);
+            channel
+                .save(db)
+                .await
+                .unwrap();
+        }
+
+        let channels = |query: &'static str| {
+            let request = get(&format!(
+                "/Items?Recursive=true&IncludeItemTypes=TvChannel&SortBy=SortName{query}"
+            ));
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                names(&body)
+            }
+        };
+        assert_eq!(channels("&Tags=news").await, vec!["Channel 1"]);
+
+        let set_policy = |change: fn(&mut crate::api::UserPolicy)| async move {
+            let mut user = db::User::get_by_username(db, "test")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = crate::api::UserPolicy::default();
+            change(&mut policy);
+            user.policy = Some(sqlx::types::Json(policy));
+            user.save(db)
+                .await
+                .unwrap();
+        };
+        set_policy(|p| p.blocked_tags = vec!["adult".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1", "Channel 3"]);
+
+        set_policy(|p| p.allowed_tags = vec!["News".to_string()]).await;
+        assert_eq!(channels("").await, vec!["Channel 1"]);
     }
 }

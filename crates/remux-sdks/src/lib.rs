@@ -1,5 +1,6 @@
-#![allow(warnings)]
+extern crate self as remux_sdks;
 
+pub mod cinemeta;
 pub mod deezer;
 pub mod introdb;
 pub mod kitsu;
@@ -11,27 +12,43 @@ pub mod trakt;
 
 mod rate_limit;
 
-use bytes::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
+pub use rate_limit::SharedRateLimit;
+
 use http::{Extensions, HeaderMap, HeaderValue, Method, header};
 use itertools::Itertools;
 use remux_utils::Secret;
-use reqwest_middleware::{ClientBuilder as MwClientBuilder, ClientWithMiddleware};
-pub use reqwest_retry::policies::ExponentialBackoff;
-use reqwest_retry::{RetryPolicy, RetryTransientMiddleware};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use std::{collections::HashMap, fmt, iter, ops, sync::Arc, time::Duration};
-#[cfg(not(target_arch = "wasm32"))]
-use {
-    async_trait::async_trait,
-    md5,
-    remux_utils::Store,
-    reqwest_middleware::{Middleware, Next},
+use reqwest_middleware::{
+    ClientBuilder as MwClientBuilder, ClientWithMiddleware, Error as MiddlewareError,
 };
+pub use reqwest_retry::policies::ExponentialBackoff;
+use reqwest_retry::{
+    RetryPolicy, RetryTransientMiddleware, Retryable, RetryableStrategy,
+    default_on_request_failure, default_on_request_success,
+};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use std::{fmt, iter, ops, sync::Arc, time::Duration};
+#[cfg(not(target_arch = "wasm32"))]
+use {md5, remux_utils::Store};
 
 #[cfg(not(target_arch = "wasm32"))]
 static HTTP_CACHE: std::sync::LazyLock<Store> =
     std::sync::LazyLock::new(|| Store::new_weighted(32 * 1024 * 1024)); // 32 MB weight cap
 
+#[cfg(not(target_arch = "wasm32"))]
+const SHARED_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(SHARED_HTTP_REQUEST_TIMEOUT)
+            .build()
+            .expect("failed to build shared HTTP client")
+    });
+
+#[cfg(target_arch = "wasm32")]
 static SHARED_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
         let mut builder = reqwest::Client::builder();
@@ -51,16 +68,22 @@ pub fn clear_http_cache() {
     HTTP_CACHE.clear();
 }
 
-/// Returns `(entry_count, weighted_size)` for the HTTP response cache.
+/// Returns `(entry_count, weighted_size)` for the deserialized response cache.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn http_cache_stats() -> (u64, u64) {
     (HTTP_CACHE.entry_count(), HTTP_CACHE.weighted_size())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hash_key(key: &str) -> String {
-    let result = md5::compute(key.as_bytes());
-    format!("{:x}", result)
+fn cache_key<T>(url: &str) -> String {
+    // A URL can legitimately be decoded into more than one output type (for
+    // example an endpoint wrapped in `Option<T>`). Keep those entries apart so
+    // `Store::get` is always a typed cache hit rather than a downcast miss.
+    format!(
+        "{}:{:x}",
+        std::any::type_name::<T>(),
+        md5::compute(url.as_bytes())
+    )
 }
 
 pub trait Auth: Send + Sync + Clone {
@@ -301,95 +324,6 @@ pub trait Endpoint {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
-struct CacheTTL(Duration);
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-struct CachedResponse {
-    status: u16,
-    body: String,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct InMemoryCacheMiddleware;
-
-#[cfg(not(target_arch = "wasm32"))]
-#[async_trait]
-impl Middleware for InMemoryCacheMiddleware {
-    async fn handle(
-        &self,
-        req: reqwest::Request,
-        extensions: &mut Extensions,
-        next: Next<'_>,
-    ) -> reqwest_middleware::Result<reqwest::Response> {
-        let ttl = extensions
-            .get::<CacheTTL>()
-            .copied();
-        // Derive the cache key from the pre-redirect URL so hits are consistent
-        // regardless of whether the server redirects the request.
-        let key = ttl.map(|_| {
-            hash_key(
-                req.url()
-                    .as_str(),
-            )
-        });
-
-        if let Some(ref k) = key {
-            if let Some(cached) = HTTP_CACHE.get::<CachedResponse>(k) {
-                let resp = http::Response::builder()
-                    .status(cached.status)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Bytes::from(
-                        cached
-                            .body
-                            .clone(),
-                    ))
-                    .unwrap();
-                return Ok(reqwest::Response::from(resp));
-            }
-        }
-
-        let resp = next
-            .run(req, extensions)
-            .await?;
-
-        if let (Some(CacheTTL(ttl)), Some(k)) = (ttl, key) {
-            if resp
-                .status()
-                .is_success()
-            {
-                let status = resp.status();
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(reqwest_middleware::Error::Reqwest)?;
-                let weight = text
-                    .len()
-                    .min(u32::MAX as usize) as u32;
-                HTTP_CACHE.save_arc_with_weight(
-                    k,
-                    Arc::new(CachedResponse {
-                        status: status.as_u16(),
-                        body: text.clone(),
-                    }),
-                    weight,
-                    ttl,
-                );
-                let rebuilt = http::Response::builder()
-                    .status(status)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Bytes::from(text))
-                    .unwrap();
-                return Ok(reqwest::Response::from(rebuilt));
-            }
-        }
-
-        Ok(resp)
-    }
-}
-
 struct DynRetryPolicy(Arc<dyn RetryPolicy + Send + Sync>);
 
 impl RetryPolicy for DynRetryPolicy {
@@ -403,22 +337,100 @@ impl RetryPolicy for DynRetryPolicy {
     }
 }
 
-fn build_mw(retry: Option<Arc<dyn RetryPolicy + Send + Sync>>) -> ClientWithMiddleware {
-    #[cfg(not(target_arch = "wasm32"))]
-    let builder =
-        MwClientBuilder::new(SHARED_HTTP_CLIENT.clone()).with(InMemoryCacheMiddleware);
-    #[cfg(target_arch = "wasm32")]
+/// Keeps retrying transient upstream failures, but never retries a request
+/// that already exceeded the client's deadline. A retry after a timeout turns
+/// one bounded request into several consecutive timeout windows.
+struct NoTimeoutRetryStrategy;
+
+impl RetryableStrategy for NoTimeoutRetryStrategy {
+    fn handle(
+        &self,
+        result: &Result<reqwest::Response, MiddlewareError>,
+    ) -> Option<Retryable> {
+        match result {
+            Err(MiddlewareError::Reqwest(error)) if error.is_timeout() => {
+                Some(Retryable::Fatal)
+            }
+            Ok(response) => default_on_request_success(response),
+            Err(error) => default_on_request_failure(error),
+        }
+    }
+}
+
+fn build_mw(
+    retry: Option<Arc<dyn RetryPolicy + Send + Sync>>,
+    default_retry_after: Duration,
+    #[cfg(not(target_arch = "wasm32"))] shared_rate_limit: Option<SharedRateLimit>,
+) -> ClientWithMiddleware {
     let builder = MwClientBuilder::new(SHARED_HTTP_CLIENT.clone());
     let builder = match retry {
-        Some(policy) => builder.with(
-            RetryTransientMiddleware::new_with_policy(DynRetryPolicy(policy))
-                .with_retry_log_level(tracing::Level::DEBUG),
-        ),
+        Some(policy) => {
+            builder.with(RetryTransientMiddleware::new_with_policy_and_strategy(
+                DynRetryPolicy(policy),
+                NoTimeoutRetryStrategy,
+            ))
+        }
         None => builder,
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.with(rate_limit::RetryAfterMiddleware);
+    let builder = builder.with(rate_limit::RetryAfterMiddleware {
+        default_retry_after,
+        shared_rate_limit,
+    });
     builder.build()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retry_strategy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_request_is_not_retried() {
+        let server = httpmock::MockServer::start();
+        let _slow = server.mock(|when, then| {
+            when.path("/slow");
+            then.status(200)
+                .delay(Duration::from_secs(1));
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let error = client
+            .get(server.url("/slow"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+
+        let retryable =
+            NoTimeoutRetryStrategy.handle(&Err(MiddlewareError::Reqwest(error)));
+        assert!(matches!(retryable, Some(Retryable::Fatal)));
+    }
+
+    #[tokio::test]
+    async fn connection_failure_remains_retryable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener
+            .local_addr()
+            .unwrap();
+        drop(listener);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let error = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect());
+
+        let retryable =
+            NoTimeoutRetryStrategy.handle(&Err(MiddlewareError::Reqwest(error)));
+        assert!(matches!(retryable, Some(Retryable::Transient)));
+    }
 }
 
 #[derive(Clone)]
@@ -427,15 +439,29 @@ pub struct RestClient<A: Auth = NoAuth> {
     base: url::Url,
     auth: Arc<A>,
     map_error: fn(u16, &str, &str) -> ClientError,
+    retry: Option<Arc<dyn RetryPolicy + Send + Sync>>,
+    default_retry_after: Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared_rate_limit: Option<SharedRateLimit>,
 }
 
 impl RestClient<NoAuth> {
     pub fn new(base: &str) -> Result<Self, url::ParseError> {
+        let default_retry_after = rate_limit::DEFAULT_RETRY_AFTER;
         Ok(Self {
-            mw: build_mw(None),
+            mw: build_mw(
+                None,
+                default_retry_after,
+                #[cfg(not(target_arch = "wasm32"))]
+                None,
+            ),
             base: url::Url::parse(format!("{}/", base.trim_end_matches('/')).as_str())?,
             auth: Arc::new(NoAuth),
             map_error: default_error_mapper,
+            retry: None,
+            default_retry_after,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_rate_limit: None,
         })
     }
 }
@@ -447,6 +473,10 @@ impl<A: Auth + Clone> RestClient<A> {
             base: self.base,
             auth: Arc::new(auth),
             map_error: self.map_error,
+            retry: self.retry,
+            default_retry_after: self.default_retry_after,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_rate_limit: self.shared_rate_limit,
         }
     }
 
@@ -459,7 +489,57 @@ impl<A: Auth + Clone> RestClient<A> {
         mut self,
         policy: P,
     ) -> Self {
-        self.mw = build_mw(Some(Arc::new(policy)));
+        self.retry = Some(Arc::new(policy));
+        self.mw = build_mw(
+            self.retry
+                .clone(),
+            self.default_retry_after,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.shared_rate_limit
+                .clone(),
+        );
+        self
+    }
+
+    /// Overrides how long to wait before retrying a 429 response that carries
+    /// no (or an unparseable) `Retry-After` header. Some upstreams — TMDB in
+    /// particular — never send that header at all, so without this every 429
+    /// falls back to the same conservative default meant for well-behaved
+    /// APIs that do send one.
+    pub fn with_default_retry_after(mut self, default: Duration) -> Self {
+        self.default_retry_after = default;
+        self.mw = build_mw(
+            self.retry
+                .clone(),
+            default,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.shared_rate_limit
+                .clone(),
+        );
+        self
+    }
+
+    /// Shares an upstream 429 cooldown with other clients.
+    ///
+    /// The same [`SharedRateLimit`] should be supplied to every client that
+    /// targets one upstream provider. It is deliberately opt-in: unrelated
+    /// providers must not block each other after one returns a 429.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_shared_rate_limit(
+        mut self,
+        shared_rate_limit: SharedRateLimit,
+    ) -> Self {
+        self.shared_rate_limit = Some(shared_rate_limit);
+        self.mw = build_mw(
+            self.retry
+                .clone(),
+            self.default_retry_after,
+            Some(
+                self.shared_rate_limit
+                    .clone()
+                    .expect("shared rate limit was set"),
+            ),
+        );
         self
     }
 
@@ -475,6 +555,28 @@ impl<A: Auth + Clone> RestClient<A> {
     pub async fn execute_arc<EP: Endpoint + Clone>(
         &self,
         endpoint: EP,
+    ) -> Result<Arc<EP::Output>, ClientError> {
+        self.execute_arc_observed(endpoint, |_, _| {})
+            .await
+    }
+
+    /// Executes an endpoint and exposes the final HTTP status and raw response
+    /// body to `on_response` before deserializing it. Cached responses do not
+    /// invoke the callback because no HTTP request was made.
+    pub async fn execute_observed<EP: Endpoint + Clone>(
+        &self,
+        endpoint: EP,
+        on_response: impl FnOnce(u16, &str),
+    ) -> Result<EP::Output, ClientError> {
+        self.execute_arc_observed(endpoint, on_response)
+            .await
+            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone()))
+    }
+
+    async fn execute_arc_observed<EP: Endpoint + Clone>(
+        &self,
+        endpoint: EP,
+        on_response: impl FnOnce(u16, &str),
     ) -> Result<Arc<EP::Output>, ClientError> {
         let path = endpoint.path();
         let mut url = self
@@ -493,6 +595,17 @@ impl<A: Auth + Clone> RestClient<A> {
                 .collect::<Vec<_>>()
                 .join("&");
             url.set_query(Some(&qs));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_key = endpoint
+            .cache_options()
+            .map(|_| cache_key::<EP::Output>(url.as_str()));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = HTTP_CACHE.get::<EP::Output>(key) {
+                return Ok(cached);
+            }
         }
 
         let mut req = SHARED_HTTP_CLIENT
@@ -532,11 +645,6 @@ impl<A: Auth + Clone> RestClient<A> {
             .map_err(ClientError::Transport)?;
 
         let mut ext = Extensions::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(opts) = endpoint.cache_options() {
-            ext.insert(CacheTTL(opts.ttl));
-        }
-
         let resp = self
             .mw
             .execute_with_extensions(request, &mut ext)
@@ -549,16 +657,22 @@ impl<A: Auth + Clone> RestClient<A> {
         let status = resp
             .status()
             .as_u16();
-        if status == 429 {
-            let retry_after_secs =
-                rate_limit::retry_after(resp.headers(), std::time::SystemTime::now())
-                    .as_secs();
-            return Err(ClientError::RateLimited { retry_after_secs });
-        }
+        let retry_after_secs = (status == 429).then(|| {
+            rate_limit::retry_after(
+                resp.headers(),
+                std::time::SystemTime::now(),
+                self.default_retry_after,
+            )
+            .as_secs()
+        });
         let text = resp
             .text()
             .await
             .unwrap_or_default();
+        on_response(status, &text);
+        if let Some(retry_after_secs) = retry_after_secs {
+            return Err(ClientError::RateLimited { retry_after_secs });
+        }
         let on_statuses = endpoint
             .cache_options()
             .map(|o| o.on_statuses)
@@ -583,11 +697,8 @@ impl<A: Auth + Clone> RestClient<A> {
                         .len()
                         .min(u32::MAX as usize) as u32;
                     HTTP_CACHE.save_arc_with_weight(
-                        hash_key(url.as_str()),
-                        Arc::new(CachedResponse {
-                            status: s,
-                            body: text,
-                        }),
+                        cache_key.expect("cache key exists for a cacheable response"),
+                        Arc::clone(&arc),
                         weight,
                         ttl,
                     );
@@ -607,11 +718,8 @@ impl<A: Auth + Clone> RestClient<A> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ttl) = endpoint.should_cache(&arc) {
                     HTTP_CACHE.save_arc_with_weight(
-                        hash_key(url.as_str()),
-                        Arc::new(CachedResponse {
-                            status: s,
-                            body: "null".to_string(),
-                        }),
+                        cache_key.expect("cache key exists for a cacheable response"),
+                        Arc::clone(&arc),
                         4,
                         ttl,
                     );
@@ -1113,6 +1221,26 @@ mod cache_tests {
             .await
             .unwrap();
         assert_eq!(mock.hits(), 2, "asked again once the short TTL was up");
+    }
+
+    #[tokio::test]
+    async fn cached_execute_arc_reuses_the_deserialized_value() {
+        let server = httpmock::MockServer::start();
+        let (mock, client, probe) =
+            probe(&server, "typed-arc", serde_json::json!(["found"]));
+        let endpoint = probe.with_cache(NEVER);
+
+        let first = client
+            .execute_arc(endpoint.clone())
+            .await
+            .unwrap();
+        let second = client
+            .execute_arc(endpoint)
+            .await
+            .unwrap();
+
+        assert_eq!(mock.hits(), 1);
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[tokio::test]

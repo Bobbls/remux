@@ -237,7 +237,7 @@ pub struct ChapterDetail {
     pub end_time: Option<f64>,
 }
 
-/// One probe result returned by `GET /api/media/info`.
+/// One probe result returned by `GET /api/media/{external_id}/versions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub content_hash: Option<String>,
@@ -255,9 +255,159 @@ pub struct MediaInfo {
     pub tracks: Vec<TrackDetail>,
 }
 
+/// Popularity or trending scores returned by `GET /api/media/{imdb_id}`.
+/// Values are already normalized to RemuxDB's 0–100 scale.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetricPeriods {
+    #[serde(rename = "alltime")]
+    pub all_time: Option<f64>,
+    pub daily: Option<f64>,
+    pub weekly: Option<f64>,
+    pub monthly: Option<f64>,
+    pub yearly: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RatingSource {
+    pub source: String,
+    pub value: f64,
+    pub votes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaRatings {
+    pub score: Option<f64>,
+    pub score_average: Option<f64>,
+    #[serde(default)]
+    pub sources: Vec<RatingSource>,
+    pub updated_at: Option<String>,
+}
+
+/// Metadata and metrics returned by `GET /api/media/{imdb_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaMetrics {
+    pub popularity: MetricPeriods,
+    pub trending: MetricPeriods,
+    pub ratings: Option<MediaRatings>,
+}
+
+#[derive(Clone)]
+struct MediaMetricsEndpoint {
+    imdb_id: String,
+    client_id: String,
+}
+
+impl Endpoint for MediaMetricsEndpoint {
+    type Output = MediaMetrics;
+
+    fn path(&self) -> String {
+        format!("/api/media/{}", self.imdb_id)
+    }
+
+    fn headers(&self) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&self.client_id) {
+            map.insert("x-client-id", value);
+        }
+        map
+    }
+}
+
+/// Result of one metrics lookup, keeping "RemuxDB has nothing for this title"
+/// apart from "RemuxDB could not answer right now" so callers can retry the latter.
+#[derive(Debug, Clone)]
+pub enum MetricsLookup {
+    Found(MediaMetrics),
+    /// The title is unknown to RemuxDB (404), or RemuxDB does not understand
+    /// its id (400). Retrying will not help, and the answer is about this
+    /// title alone, so it is safe to remember.
+    NotFound,
+    /// The request failed for a reason that says nothing about the title:
+    /// 401/403/422, an unparseable response or an invalid base url. A
+    /// systemic problem such as a Cloudflare 403 lands here for every title,
+    /// so callers must not remember it as "RemuxDB has nothing". Retrying
+    /// will not help either.
+    Rejected,
+    /// Rate limited, 5xx (including Cloudflare's 52x) or a transport error,
+    /// still failing after the client's own short retries.
+    Unavailable,
+}
+
+/// Whether `error` is the kind of failure that may clear up if we wait.
+fn is_transient(error: &ClientError) -> bool {
+    match error {
+        ClientError::Http { status, .. } => *status == 429 || *status >= 500,
+        ClientError::RateLimited { .. } | ClientError::Transport(_) => true,
+        _ => false,
+    }
+}
+
+fn classify_metrics(result: Result<MediaMetrics, ClientError>) -> MetricsLookup {
+    match result {
+        Ok(metrics) => MetricsLookup::Found(metrics),
+        Err(ClientError::Http { status: 404, .. }) => MetricsLookup::NotFound,
+        Err(error) if is_transient(&error) => {
+            debug!(%error, "remuxdb: metrics temporarily unavailable");
+            MetricsLookup::Unavailable
+        }
+        // 400 means RemuxDB does not understand the id; same as the probe
+        // path, where it is deliberately treated like a 404.
+        Err(error @ ClientError::Http { status: 400, .. }) => {
+            debug!(%error, "remuxdb: metrics request rejected");
+            MetricsLookup::NotFound
+        }
+        Err(error) => {
+            warn!(%error, "remuxdb: metrics fetch failed");
+            MetricsLookup::Rejected
+        }
+    }
+}
+
+/// Fetch RemuxDB's canonical popularity, trending, and rating data for an IMDb title.
+/// Unlike [`fetch_media_metrics`] this reports whether a miss is worth retrying.
+pub async fn lookup_media_metrics(
+    base_url: &str,
+    client_id: &str,
+    imdb_id: &str,
+) -> MetricsLookup {
+    let client = match RestClient::new(base_url.trim_end_matches('/')) {
+        Ok(client) => client
+            .with_retry(crate::ExponentialBackoff::builder().build_with_max_retries(3)),
+        Err(error) => {
+            warn!(%error, "remuxdb: invalid base url");
+            return MetricsLookup::Rejected;
+        }
+    };
+    classify_metrics(
+        client
+            .execute(MediaMetricsEndpoint {
+                imdb_id: imdb_id.to_string(),
+                client_id: client_id.to_string(),
+            })
+            .await,
+    )
+}
+
+/// Fetch RemuxDB's canonical popularity, trending, and rating data for an IMDb title.
+/// Returns `None` for a missing title or an unavailable service.
+pub async fn fetch_media_metrics(
+    base_url: &str,
+    client_id: &str,
+    imdb_id: &str,
+) -> Option<MediaMetrics> {
+    match lookup_media_metrics(base_url, client_id, imdb_id).await {
+        MetricsLookup::Found(metrics) => Some(metrics),
+        MetricsLookup::NotFound => None,
+        MetricsLookup::Rejected | MetricsLookup::Unavailable => {
+            warn!(%imdb_id, "remuxdb: metrics fetch failed");
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MediaInfoEndpoint {
-    imdb_id: String,
+    external_id: String,
     season: Option<i32>,
     episode: Option<i32>,
     token: Option<String>,
@@ -268,14 +418,14 @@ impl Endpoint for MediaInfoEndpoint {
     type Output = Vec<MediaInfo>;
 
     fn path(&self) -> String {
-        let mut path = format!("/api/media/info?imdb_id={}", self.imdb_id);
-        if let Some(s) = self.season {
-            path.push_str(&format!("&season={s}"));
+        // The server reads season/episode from the id itself (`tt0903747:1:1`);
+        // a bare id is a series-level lookup.
+        match (self.season, self.episode) {
+            (Some(s), Some(e)) => {
+                format!("/api/media/{}:{s}:{e}/versions", self.external_id)
+            }
+            _ => format!("/api/media/{}/versions", self.external_id),
         }
-        if let Some(e) = self.episode {
-            path.push_str(&format!("&episode={e}"));
-        }
-        path
     }
 
     fn headers(&self) -> HeaderMap {
@@ -295,12 +445,16 @@ impl Endpoint for MediaInfoEndpoint {
 }
 
 /// Fetch probe versions for a media title from RemuxDB.
+/// `external_id` is the item's imdb id (e.g. `tt0113277`) or, absent that, a
+/// `tmdb:{id}`-prefixed id — imdb takes priority when both are known, per
+/// `db::ExternalIds::stremio_lookup_id`, which callers should use to build it.
+/// For an episode pass the *series* id plus `season` and `episode`.
 /// Returns `None` on 404 or any error (failures are logged at debug level).
 pub async fn fetch_probe(
     base_url: &str,
     token: Option<&str>,
     client_id: Option<&str>,
-    imdb_id: &str,
+    external_id: &str,
     season: Option<i32>,
     episode: Option<i32>,
 ) -> Option<Vec<MediaInfo>> {
@@ -312,7 +466,7 @@ pub async fn fetch_probe(
         }
     };
     let ep = MediaInfoEndpoint {
-        imdb_id: imdb_id.to_string(),
+        external_id: external_id.to_string(),
         season,
         episode,
         token: token.map(|s| s.to_string()),
@@ -326,7 +480,11 @@ pub async fn fetch_probe(
             debug!(count = versions.len(), "remuxdb: probe versions fetched");
             Some(versions)
         }
-        Err(ClientError::Http { status: 404, .. }) => None,
+        // 400 means RemuxDB does not understand the id (it rejects some
+        // `tmdb:` ids as "invalid media_id format"); nothing to retry or warn about.
+        Err(ClientError::Http {
+            status: 400 | 404, ..
+        }) => None,
         Err(e) => {
             warn!(error = %e, "remuxdb: probe fetch failed");
             None
@@ -338,10 +496,7 @@ impl TryFrom<&MediaStream> for TrackPayload {
     type Error = ();
 
     fn try_from(ms: &MediaStream) -> Result<Self, ()> {
-        match ms
-            .type_
-            .ok_or(())?
-        {
+        match ms.type_ {
             MediaStreamType::Video => Ok(TrackPayload::Video(VideoTrackPayload {
                 idx: ms.index as i32,
                 codec: ms
@@ -400,7 +555,7 @@ impl TryFrom<&MediaStream> for TrackPayload {
                 rotation: ms
                     .rotation
                     .map(|r| r as i32),
-                is_default: ms.is_default,
+                is_default: Some(ms.is_default),
                 is_forced: Some(ms.is_forced),
                 is_external: Some(ms.is_external),
                 is_hearing_impaired: Some(ms.is_hearing_impaired),
@@ -408,7 +563,11 @@ impl TryFrom<&MediaStream> for TrackPayload {
                 is_anamorphic: ms.is_anamorphic,
                 hdr10_plus_present: Some(matches!(
                     ms.video_range_type,
-                    Some(VideoRangeType::Hdr10Plus)
+                    Some(
+                        VideoRangeType::Hdr10Plus
+                            | VideoRangeType::DoviWithHdr10Plus
+                            | VideoRangeType::DoviWithElHdr10Plus
+                    )
                 )),
                 dv_profile: ms
                     .dv_profile
@@ -475,7 +634,7 @@ impl TryFrom<&MediaStream> for TrackPayload {
                 language: ms
                     .language
                     .clone(),
-                is_default: ms.is_default,
+                is_default: Some(ms.is_default),
                 is_forced: Some(ms.is_forced),
                 is_external: Some(ms.is_external),
                 is_hearing_impaired: Some(ms.is_hearing_impaired),
@@ -495,7 +654,7 @@ impl TryFrom<&MediaStream> for TrackPayload {
                     comment: ms
                         .comment
                         .clone(),
-                    is_default: ms.is_default,
+                    is_default: Some(ms.is_default),
                     is_forced: Some(ms.is_forced),
                     is_external: Some(ms.is_external),
                     is_hearing_impaired: Some(ms.is_hearing_impaired),
@@ -512,10 +671,10 @@ impl From<&TrackDetail> for MediaStream {
             .kind
             .as_str()
         {
-            "video" => Some(MediaStreamType::Video),
-            "audio" => Some(MediaStreamType::Audio),
-            "subtitle" => Some(MediaStreamType::Subtitle),
-            _ => None,
+            "video" => MediaStreamType::Video,
+            "audio" => MediaStreamType::Audio,
+            "subtitle" => MediaStreamType::Subtitle,
+            _ => MediaStreamType::Data,
         };
         let range_type = if let Some(dv) = t.dv_profile {
             if dv > 0 {
@@ -561,10 +720,10 @@ impl From<&TrackDetail> for MediaStream {
             language: t
                 .language
                 .clone(),
-            is_default: Some(t.is_default),
-            is_forced: t.is_forced,
+            is_default: t.is_default,
+            is_forced: t.is_forced || title_forced,
             is_external: t.is_external,
-            is_hearing_impaired: t.is_hearing_impaired,
+            is_hearing_impaired: t.is_hearing_impaired || title_hearing_impaired,
             width: t
                 .width
                 .map(|v| v as i64),
@@ -592,11 +751,11 @@ impl From<&TrackDetail> for MediaStream {
             rotation: t
                 .rotation
                 .map(|v| v as i64),
-            video_range: Some(video_range),
-            video_range_type: Some(range_type),
             dv_profile: t
                 .dv_profile
+                .filter(|&profile| profile > 0)
                 .map(|v| v as i64),
+            hdr10_plus_present_flag: Some(t.hdr10_plus_present),
             is_anamorphic: Some(t.is_anamorphic),
             level: t
                 .level
@@ -614,7 +773,32 @@ impl From<&TrackDetail> for MediaStream {
                 .channel_layout
                 .clone(),
             ..Default::default()
+        };
+        if stream.type_ == MediaStreamType::Video {
+            // RemuxDB keeps the Dolby Vision profile but not which base layer
+            // it carries, which the colour transfer tells.
+            stream.dv_bl_signal_compatibility_id = stream
+                .dv_profile
+                .map(|profile| {
+                    match (
+                        profile,
+                        stream
+                            .color_transfer
+                            .as_deref(),
+                    ) {
+                        (7, _) => 6,
+                        (5, _) => 0,
+                        (_, Some("smpte2084")) => 1,
+                        (_, Some("arib-std-b67")) => 4,
+                        (8, _) => 2,
+                        _ => 0,
+                    }
+                });
+            let (range, range_type) = stream.video_color_range();
+            stream.video_range = Some(range);
+            stream.video_range_type = Some(range_type);
         }
+        stream
     }
 }
 

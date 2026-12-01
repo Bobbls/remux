@@ -617,6 +617,8 @@ html, body {
 .btn-device-revoke:hover:not(:disabled) { background: var(--error); color: #fff; }
 .btn-device-revoke:disabled { opacity: .35; cursor: not-allowed; }
 
+.btn.btn-device-details { height: 28px; padding: 0 8px; font-size: .65rem; }
+
 /* ── Device rows (responsive) ────────────────────────────────────── */
 .device-row {
   display: flex;
@@ -628,7 +630,11 @@ html, body {
 .device-col-name   { flex: 1 1 0; min-width: 0; padding: 8px 12px 8px 20px; }
 .device-col-app    { flex: 0 0 auto; padding: 8px 12px; max-width: 180px; min-width: 0; }
 .device-col-time   { flex: 0 0 auto; padding: 8px 12px; text-align: right; font-family: var(--font-mono); font-size: .7rem; color: var(--text-dim); white-space: nowrap; }
-.device-col-action { flex: 0 0 auto; padding: 8px 20px 8px 12px; }
+.device-col-action { flex: 0 0 auto; padding: 8px 20px 8px 12px; display: flex; align-items: center; gap: 10px; }
+
+.field-hint.device-4k-on { color: var(--success); }
+
+.device-details .kv-value { text-align: right; overflow-wrap: anywhere; }
 
 /* Truncate long app version strings (e.g. git-hash builds) */
 .device-col-app .session-client-badge {
@@ -649,7 +655,7 @@ html, body {
     align-items: center;
   }
   .device-col-name   { grid-area: name;   padding: 8px 12px 2px 20px; }
-  .device-col-action { grid-area: action; padding: 8px 20px 2px 12px; align-self: center; }
+  .device-col-action { grid-area: action; padding: 8px 20px 2px 12px; align-self: center; flex-wrap: wrap; justify-content: flex-end; }
   .device-col-app    { grid-area: app;    padding: 2px 12px 8px; }
   .device-col-app .session-client-badge { display: inline-block; }
   .device-col-time   { grid-area: time;   padding: 2px 12px 8px; text-align: right; white-space: nowrap; }
@@ -767,6 +773,48 @@ html, body {
 
 .field-input::placeholder {
   color: var(--text-dim);
+}
+
+/* Keep the webhook editor from widening on small screens. */
+.webhooks-layout {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1.4fr);
+  gap: 24px;
+  min-width: 0;
+}
+.webhooks-list, .webhooks-form { min-width: 0; }
+.webhooks-form { display: flex; flex-direction: column; gap: 14px; }
+.webhooks-form .field-input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+
+@media (max-width: 640px) {
+  .webhooks-layout { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+}
+
+.webhooks-toolbar { display: flex; justify-content: flex-end; margin-bottom: 16px; }
+.webhooks-table-wrap { width: 100%; overflow-x: auto; }
+.webhooks-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.webhooks-table th, .webhooks-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.webhooks-table th { color: var(--text-secondary); font: 600 .68rem var(--font-mono); letter-spacing: .08em; text-transform: uppercase; }
+.webhooks-table td { font-size: .78rem; }
+.webhooks-url { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); color: var(--text-secondary); }
+.webhooks-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.webhooks-status { color: var(--text-dim); font-family: var(--font-mono); font-size: .7rem; }
+.webhooks-status-on { color: var(--primary); }
+.webhook-event-switches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; }
+.webhook-event-switch { border-bottom: 1px solid var(--border); }
+.webhook-hint { color: var(--text-muted); font-size: .7rem; margin: -4px 0 6px; }
+.webhook-header-list { display: flex; flex-direction: column; gap: 8px; }
+.webhook-header-row { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr) auto; gap: 8px; align-items: center; }
+.webhook-header-delete { white-space: nowrap; }
+.webhook-add-header { align-self: flex-start; margin-top: 8px; }
+
+@media (max-width: 640px) {
+  .webhooks-table th:nth-child(2), .webhooks-table td:nth-child(2) { display: none; }
+  .webhooks-table th, .webhooks-table td { padding: 9px 6px; }
+  .webhooks-actions { flex-direction: column; align-items: stretch; }
+  .webhook-event-switches { grid-template-columns: minmax(0, 1fr); }
+  .webhook-header-row { grid-template-columns: minmax(0, 1fr); }
+  .webhook-header-delete { justify-self: start; }
 }
 
 /* ── Alert ───────────────────────────────────────────────────────── */
@@ -965,6 +1013,18 @@ html, body {
   background: transparent;
 }
 
+.task-badge-neutral {
+  color: var(--text-muted);
+  border-color: var(--text-dim);
+  background: transparent;
+}
+
+.task-badge-warning {
+  color: var(--warning);
+  border-color: var(--warning);
+  background: transparent;
+}
+
 /* ── Task controls ───────────────────────────────────────────────── */
 .task-right {
   display: flex;
@@ -992,6 +1052,17 @@ html, body {
 }
 .card-body.tight .loading-text { padding: 16px 20px; }
 .card-body.tight .empty-state  { padding: 24px 20px; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinner {
+  display: inline-block;
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(255,255,255,0.25);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
 
 /* ── Sidebar layout ──────────────────────────────────────────────── */
 .layout {
@@ -1737,6 +1808,11 @@ html, body {
   --modal-w: 600px;
 }
 
+/* Modals hosting the filter rule editor, whose rows need more room. */
+.modal--filters {
+  width: min(720px, calc(100vw - 32px));
+}
+
 /* ── Addon list cards ───────────────────────────────────────────── */
 .addon-list {
   display: grid;
@@ -2099,10 +2175,11 @@ html, body {
 }
 
 .chip-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   min-width: 0;
+  /* Wrap instead of truncating: catalog chips are "addon — catalog" and the
+     informative part comes after the long addon name; touch has no hover. */
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .chip-remove {

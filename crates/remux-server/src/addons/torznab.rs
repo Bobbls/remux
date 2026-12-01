@@ -219,9 +219,9 @@ impl TorznabAddon {
                     probe_data: Some(api::MediaSourceInfo {
                         media_streams: vec![api::MediaStream {
                             index: 0,
-                            type_: Some(api::MediaStreamType::Audio),
+                            type_: api::MediaStreamType::Audio,
                             codec,
-                            is_default: Some(true),
+                            is_default: true,
                             ..Default::default()
                         }],
                         ..Default::default()
@@ -386,17 +386,17 @@ impl TorznabAddon {
     }
 
     async fn fetch_items(&self, query: &str, cat: &str) -> Result<Vec<TorznabItem>> {
-        let search_url = format!(
-            "{}?t=search&q={}&cat={}&limit={}",
-            self.url,
-            urlencoding::encode(query),
-            cat,
-            MAX_CANDIDATES
-        );
+        let mut search_url = url::Url::parse(&self.url)?;
+        search_url
+            .query_pairs_mut()
+            .append_pair("t", "search")
+            .append_pair("q", query)
+            .append_pair("cat", cat)
+            .append_pair("limit", &MAX_CANDIDATES.to_string());
 
         let resp = self
             .client
-            .get(&search_url)
+            .get(search_url)
             .send()
             .await?;
         if !resp
@@ -421,6 +421,7 @@ impl TorznabAddon {
 #[derive(Debug, Clone)]
 struct MediaSearch {
     title: String,
+    #[allow(dead_code)] // only the tokens are matched on
     extra: Option<String>,
     title_tokens: Vec<String>,
     extra_tokens: Vec<String>,
@@ -728,15 +729,6 @@ enum AudioFormatHint {
 }
 
 impl AudioFormatHint {
-    fn mime_type(self) -> &'static str {
-        match self {
-            Self::Flac => "audio/flac",
-            Self::Mp3 => "audio/mpeg",
-            Self::Aac => "audio/mp4",
-            Self::Opus | Self::Vorbis => "audio/webm",
-        }
-    }
-
     fn codec(self) -> &'static str {
         match self {
             Self::Flac => "flac",
@@ -900,6 +892,40 @@ fn build_client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_preserves_existing_query_and_encoding() {
+        let server = httpmock::MockServer::start();
+        let search = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api")
+                .query_param("apikey", "test +&key")
+                .query_param("tag", "first")
+                .query_param("tag", "second")
+                .query_param("t", "search")
+                .query_param("q", "Film + cinéma & more")
+                .query_param("cat", "2000")
+                .query_param("limit", &MAX_CANDIDATES.to_string());
+            then.status(200)
+                .body("<rss><channel/></rss>");
+        });
+        let addon = TorznabAddon {
+            url: format!(
+                "{}?apikey=test%20%2B%26key&tag=first&tag=second#unused",
+                server.url("/api")
+            ),
+            name: "Test".into(),
+            client: build_client(),
+        };
+        assert!(
+            addon
+                .fetch_items("Film + cinéma & more", "2000")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        search.assert_hits(1);
+    }
 
     #[test]
     fn parses_torznab_items() {

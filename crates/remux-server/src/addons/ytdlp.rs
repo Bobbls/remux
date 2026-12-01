@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
-use sqlx::types::Json;
 use std::{path::PathBuf, sync::Arc};
 use tokio::process::Command;
 use tracing::{debug, warn};
@@ -158,6 +157,8 @@ inventory::submit! {
 
 pub struct YtDlpAddon {
     cookies: Option<String>,
+    /// `Config::ytdlp_extra_args`, split on whitespace.
+    extra_args: Vec<String>,
     executable: PathBuf,
     extra_args: Vec<String>,
     bgutil_script_path: PathBuf,
@@ -642,7 +643,9 @@ impl YtDlpAddon {
             } else {
                 meta.title
             },
-            description: meta.description,
+            description: meta
+                .description
+                .and_then(|d| db::NonEmptyString::try_new(d).ok()),
             runtime: meta
                 .duration
                 .map(|d| d as i64),
@@ -925,6 +928,12 @@ impl YtDlpAddon {
                     response_headers: Default::default(),
                 },
                 name: Some(f.label()),
+                // Stream dedup keys on filename/size/addon; without a per-format
+                // filename every format of a video collapses into the first one.
+                filename: f
+                    .format_id
+                    .as_ref()
+                    .map(|id| format!("ytdlp-{id}")),
                 probe_data: Some(api::MediaSourceInfo {
                     container: f
                         .container()
@@ -938,7 +947,7 @@ impl YtDlpAddon {
                     bitrate: f.bitrate(),
                     media_streams: vec![api::MediaStream {
                         index: 0,
-                        type_: Some(api::MediaStreamType::Audio),
+                        type_: api::MediaStreamType::Audio,
                         codec,
                         channels: f
                             .audio_channels
@@ -946,7 +955,7 @@ impl YtDlpAddon {
                         sample_rate: f
                             .asr
                             .map(|r| r as i64),
-                        is_default: Some(true),
+                        is_default: true,
                         display_title: Some(display_title),
                         ..Default::default()
                     }],
@@ -956,9 +965,11 @@ impl YtDlpAddon {
             }
         };
 
+        // yt-dlp lists formats worst-first; offer the best audio first.
         let audio_only: Vec<crate::stream::StreamInfo> = video
             .formats
             .iter()
+            .rev()
             .filter(|f| {
                 f.url
                     .is_some()
@@ -1281,7 +1292,7 @@ mod tests {
     fn track(artist_name: Option<&str>, description: Option<&str>) -> db::Media {
         db::Media {
             title: "Hello".to_string(),
-            description: description.map(String::from),
+            description: description.and_then(|d| db::NonEmptyString::try_new(d).ok()),
             external_ids: db::ExternalIds {
                 artist_name: artist_name.map(String::from),
                 ..Default::default()

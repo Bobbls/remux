@@ -13,16 +13,67 @@ use uuid::Uuid;
 use crate::{
     AppState, IntoApiError, OptionExt, ResultExt,
     addons::{
-        Addon, AddonCatalogDto, AddonDto, AddonMetadata, CreateAddonRequest,
-        UpdateAddonCatalogRequest, UpdateAddonRequest, registered_presets,
-        set_user_addon_override, user_addon_override,
+        Addon, AddonCapabilities, AddonCatalogDto, AddonDto, AddonMetadata,
+        AddonPreset, AddonService, CreateAddonRequest, UpdateAddonCatalogRequest,
+        UpdateAddonRequest, registered_presets, set_user_addon_override,
+        user_addon_override,
     },
     db::{MediaKind as DbMediaKind, auth},
 };
 use axum_anyhow::ApiResult as Result;
-use remux_sdks::remux::MediaKind;
 
-async fn addon_to_dto(addon: Addon, config: &crate::Config) -> AddonDto {
+type CapabilitySnapshot = (Vec<remux_sdks::stremio::ResourceType>, Vec<DbMediaKind>);
+
+fn preset_capability_snapshot(preset: &dyn AddonPreset) -> CapabilitySnapshot {
+    let metadata = preset.metadata();
+    (
+        metadata
+            .supported_resources
+            .into_iter()
+            .map(|resource| resource.name)
+            .collect(),
+        metadata
+            .supported_types
+            .into_iter()
+            .map(DbMediaKind::from)
+            .collect(),
+    )
+}
+
+async fn capability_snapshot(
+    preset: &dyn AddonPreset,
+    caps: &AddonCapabilities,
+) -> anyhow::Result<CapabilitySnapshot> {
+    let Some(kind) = caps
+        .kind
+        .as_deref()
+    else {
+        return Ok(preset_capability_snapshot(preset));
+    };
+    let Some((resources, types)) = kind
+        .available_info()
+        .await?
+    else {
+        return Ok(preset_capability_snapshot(preset));
+    };
+    let resources = resources
+        .into_iter()
+        .map(|resource| resource.name)
+        .collect();
+    let types: Vec<_> = types
+        .into_iter()
+        .filter_map(crate::addons::recognized_manifest_media_kind)
+        .map(DbMediaKind::from)
+        .collect();
+    let types = if types.is_empty() {
+        preset_capability_snapshot(preset).1
+    } else {
+        types
+    };
+    Ok((resources, types))
+}
+
+fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
     let preset = registered_presets()
         .into_iter()
         .find(|p| {
@@ -32,13 +83,35 @@ async fn addon_to_dto(addon: Addon, config: &crate::Config) -> AddonDto {
                     .kind
         });
 
+    let mut manifest_unreachable = false;
     let (
         supported_resources,
         supported_types,
         supported_resources_user,
         supported_types_user,
     ) = if let Some(ref p) = preset {
-        let meta = p.metadata();
+        // Runtime metadata was resolved when the addon was loaded. Listing
+        // addons must not make another remote manifest request: one stalled
+        // provider would otherwise hold the entire dashboard response open.
+        let loaded = addons.list();
+        let runtime = loaded
+            .iter()
+            .find(|r| {
+                r.row
+                    .id
+                    == addon.id
+            });
+        manifest_unreachable = runtime.is_some_and(|r| {
+            r.caps
+                .manifest_unreachable
+        });
+        let meta = runtime
+            .map(|r| {
+                r.caps
+                    .metadata
+                    .clone()
+            })
+            .unwrap_or_else(|| p.metadata());
         let resources_user = meta
             .supported_resources_user
             .clone();
@@ -90,16 +163,8 @@ async fn addon_to_dto(addon: Addon, config: &crate::Config) -> AddonDto {
                     ),
                 }
             }
-            Err(_) => (
-                meta.supported_resources
-                    .into_iter()
-                    .map(|r| r.name)
-                    .collect(),
-                meta.supported_types,
-                resources_user,
-                types_user,
-            ),
         }
+        (resources, types, resources_user, types_user)
     } else {
         (vec![], vec![], vec![], vec![])
     };
@@ -116,10 +181,12 @@ async fn addon_to_dto(addon: Addon, config: &crate::Config) -> AddonDto {
         resources: addon.resources,
         types: addon
             .types
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect(),
+            .map(|types| {
+                types
+                    .into_iter()
+                    .map(Into::into)
+                    .collect()
+            }),
         enabled: addon.enabled,
         supported_resources,
         supported_types,
@@ -129,11 +196,14 @@ async fn addon_to_dto(addon: Addon, config: &crate::Config) -> AddonDto {
         system: addon.system,
         is_default: addon.is_default,
         http_redirect_stream: addon.http_redirect_stream,
+        subtitle_extraction: addon.subtitle_extraction,
+        probe_on_scan: addon.probe_on_scan,
         service_filter: addon.service_filter,
         description: preset.map(|p| {
             p.metadata()
                 .description
         }),
+        manifest_unreachable,
         created_at: addon.created_at,
         updated_at: addon.updated_at,
     }
@@ -166,19 +236,17 @@ pub async fn list_addons(
             .db,
     )
     .await?;
-    let dtos = futures::future::join_all(
-        addons
-            .into_iter()
-            .map(|a| {
-                addon_to_dto(
-                    a,
-                    &state
-                        .ctx
-                        .config,
-                )
-            }),
-    )
-    .await;
+    let dtos = addons
+        .into_iter()
+        .map(|addon| {
+            addon_to_dto(
+                addon,
+                &state
+                    .ctx
+                    .addons,
+            )
+        })
+        .collect();
     Ok(Json(dtos))
 }
 
@@ -231,7 +299,6 @@ pub async fn create_addon(
             )
         })
         .context_bad_request("Unknown addon kind")?;
-
     let addon_id = Uuid::new_v4();
     let normalized_config = preset
         .normalize_cfg(
@@ -253,64 +320,33 @@ pub async fn create_addon(
                 .config,
         )
         .context_bad_request("Invalid addon configuration")?;
-    let kind_ref = caps
-        .kind
-        .as_deref();
-
-    let metadata = preset.metadata();
-    let avail_info = if let Some(k) = kind_ref {
-        k.available_info()
+    let (derived_resources, derived_types) =
+        capability_snapshot(preset.as_ref(), &caps)
             .await
-            .context_not_reachable()?
-    } else {
-        None
-    };
+            .context_not_reachable()?;
 
     let resources: Vec<remux_sdks::stremio::ResourceType> = if payload
         .resources
         .is_empty()
     {
-        match &avail_info {
-            Some((refs, _)) => refs
-                .iter()
-                .map(|r| {
-                    r.name
-                        .clone()
-                })
-                .collect(),
-            None => metadata
-                .supported_resources
-                .iter()
-                .map(|r| {
-                    r.name
-                        .clone()
-                })
-                .collect(),
-        }
+        derived_resources
     } else {
         payload.resources
     };
-    let types: Vec<DbMediaKind> = if payload
+    let types = if payload
         .types
         .is_empty()
     {
-        match avail_info {
-            Some((_, t)) => t
-                .into_iter()
-                .filter_map(|t| DbMediaKind::try_from(t).ok())
-                .collect(),
-            None => metadata
-                .supported_types
+        // Every type the addon supports; an empty list would mean none.
+        (!derived_types.is_empty()).then_some(derived_types)
+    } else {
+        Some(
+            payload
+                .types
                 .into_iter()
                 .map(DbMediaKind::from)
                 .collect(),
-        }
-    } else {
-        payload
-            .types
-            .into_iter()
-            .map(DbMediaKind::from)
-            .collect()
+        )
     };
 
     let now = Utc::now().naive_utc();
@@ -327,6 +363,8 @@ pub async fn create_addon(
         system: false,
         is_default: payload.is_default,
         http_redirect_stream: false,
+        subtitle_extraction: false,
+        probe_on_scan: false,
         service_filter: vec![],
     };
 
@@ -351,15 +389,12 @@ pub async fn create_addon(
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(
-            addon_to_dto(
-                addon,
-                &state
-                    .ctx
-                    .config,
-            )
-            .await,
-        ),
+        Json(addon_to_dto(
+            addon,
+            &state
+                .ctx
+                .addons,
+        )),
     ))
 }
 
@@ -371,6 +406,19 @@ pub async fn update_addon(
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateAddonRequest>,
 ) -> Result<Json<AddonDto>> {
+    let UpdateAddonRequest {
+        name,
+        config,
+        resources,
+        types,
+        enabled,
+        priority,
+        is_default,
+        http_redirect_stream,
+        subtitle_extraction,
+        probe_on_scan,
+        service_filter,
+    } = payload;
     let mut addon = Addon::get(
         &state
             .ctx
@@ -380,49 +428,55 @@ pub async fn update_addon(
     .await?
     .context_not_found("Addon not found")?;
 
-    // System addons cannot have their resources or content types modified.
-    // Silently skip these fields so the rest of the update still saves.
-    if let Some(resources) = payload.resources {
+    // Keep these Options available below: explicit fields take precedence over
+    // capability values derived when the config changes.
+    if let Some(resources) = &resources {
         if addon.system {
-            if resources != addon.resources {
+            if resources != &addon.resources {
                 warn!("ignoring resources change on system addon {}", addon.id);
             }
         } else {
-            addon.resources = resources;
+            addon.resources = resources.clone();
         }
     }
-    if let Some(types) = payload.types {
-        if addon.system {
-            let new_types: Vec<_> = types
-                .into_iter()
+    if let Some(types) = &types {
+        let types = Some(
+            types
+                .iter()
+                .cloned()
                 .map(DbMediaKind::from)
-                .collect();
-            if new_types != addon.types {
+                .collect(),
+        );
+        if addon.system {
+            if types != addon.types {
                 warn!("ignoring types change on system addon {}", addon.id);
             }
         } else {
-            addon.types = types
-                .into_iter()
-                .map(DbMediaKind::from)
-                .collect();
+            addon.types = types;
         }
     }
-    if let Some(name) = payload.name {
+    if let Some(name) = name {
         addon.name = name;
     }
-    if let Some(enabled) = payload.enabled {
+    if let Some(enabled) = enabled {
         addon.enabled = enabled;
     }
-    if let Some(priority) = payload.priority {
+    if let Some(priority) = priority {
         addon.priority = priority;
     }
-    if let Some(is_default) = payload.is_default {
+    if let Some(is_default) = is_default {
         addon.is_default = is_default;
     }
-    if let Some(http_redirect_stream) = payload.http_redirect_stream {
+    if let Some(http_redirect_stream) = http_redirect_stream {
         addon.http_redirect_stream = http_redirect_stream;
     }
-    if let Some(service_filter) = payload.service_filter {
+    if let Some(probe_on_scan) = probe_on_scan {
+        addon.probe_on_scan = probe_on_scan;
+    }
+    if let Some(subtitle_extraction) = subtitle_extraction {
+        addon.subtitle_extraction = subtitle_extraction;
+    }
+    if let Some(service_filter) = service_filter {
         addon.service_filter = service_filter;
     }
     addon.updated_at = Utc::now().naive_utc();
@@ -445,7 +499,8 @@ pub async fn update_addon(
             )
         })
         .context_bad_request("Unknown addon kind")?;
-    if let Some(config) = payload.config {
+    let config_changed = config.is_some();
+    if let Some(config) = config {
         addon
             .preset
             .config = preset
@@ -458,7 +513,7 @@ pub async fn update_addon(
             .context_bad_request("Invalid addon configuration")?
             .into();
     }
-    preset
+    let caps = preset
         .from_cfg(
             addon.id,
             &addon.preset.config,
@@ -467,6 +522,27 @@ pub async fn update_addon(
                 .config,
         )
         .context_bad_request("Invalid addon configuration")?;
+
+    if config_changed && !addon.system {
+        let (derived_resources, derived_types) =
+            match capability_snapshot(preset.as_ref(), &caps).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    warn!(
+                        addon_id = %addon.id,
+                        %error,
+                        "failed to refresh addon capabilities; using preset metadata"
+                    );
+                    preset_capability_snapshot(preset.as_ref())
+                }
+            };
+        if resources.is_none() {
+            addon.resources = derived_resources;
+        }
+        if types.is_none() {
+            addon.types = (!derived_types.is_empty()).then_some(derived_types);
+        }
+    }
 
     addon
         .update(
@@ -487,15 +563,12 @@ pub async fn update_addon(
                 .config,
         )
         .await?;
-    Ok(Json(
-        addon_to_dto(
-            addon,
-            &state
-                .ctx
-                .config,
-        )
-        .await,
-    ))
+    Ok(Json(addon_to_dto(
+        addon,
+        &state
+            .ctx
+            .addons,
+    )))
 }
 
 /// Delete an addon instance.
@@ -587,6 +660,7 @@ pub async fn get_addon_catalogs(
             max_items: c.max_items,
             tags: c.tags,
             collection_id: Some(c.collection_id),
+            collection: c.collection,
         })
         .collect();
 
@@ -631,12 +705,20 @@ pub async fn update_addon_catalogs(
                     })
                     .unwrap_or_default()
             });
+        let collection = req
+            .collection
+            .unwrap_or_else(|| {
+                states
+                    .get(&local_id)
+                    .is_some_and(|s| s.collection)
+            });
         states.insert(
             local_id.clone(),
             crate::addons::CatalogState {
                 enabled: req.enabled,
                 max_items: req.max_items,
                 tags: new_tags.clone(),
+                collection,
             },
         );
 
@@ -729,14 +811,80 @@ pub async fn set_user_addons(
 mod test {
     use super::*;
     use crate::integration_test::{auth_header_with_token, authenticated_server};
+    use async_trait::async_trait;
     use http::header::HeaderValue;
+    use remux_sdks::remux::MediaKind;
     use serde_json::json;
+    use std::sync::Arc;
+
+    struct ManifestKind(Vec<remux_sdks::stremio::MediaType>);
+
+    #[async_trait]
+    impl crate::addons::AddonKind for ManifestKind {
+        fn id(&self) -> &'static str {
+            "test"
+        }
+
+        async fn available_info(
+            &self,
+        ) -> anyhow::Result<
+            Option<(
+                Vec<remux_sdks::stremio::ResourceRef>,
+                Vec<remux_sdks::stremio::MediaType>,
+            )>,
+        > {
+            Ok(Some((
+                vec![],
+                self.0
+                    .clone(),
+            )))
+        }
+    }
 
     fn auth(token: &str) -> (http::header::HeaderName, HeaderValue) {
         (
             http::header::AUTHORIZATION,
             HeaderValue::from_str(&auth_header_with_token(token)).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn capability_snapshot_uses_shared_mapping_and_falls_back_for_unknown_types()
+    {
+        let preset = registered_presets()
+            .into_iter()
+            .find(|preset| preset.id() == "stremio")
+            .unwrap();
+
+        let genre = capability_snapshot(
+            preset.as_ref(),
+            &AddonCapabilities {
+                kind: Some(Arc::new(ManifestKind(vec![
+                    remux_sdks::stremio::MediaType::Other("genre".to_string()),
+                ]))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(genre.1, vec![DbMediaKind::Genre]);
+
+        let unknown = capability_snapshot(
+            preset.as_ref(),
+            &AddonCapabilities {
+                kind: Some(Arc::new(ManifestKind(vec![
+                    remux_sdks::stremio::MediaType::Other("anime".to_string()),
+                ]))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !unknown
+                .1
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -774,6 +922,24 @@ mod test {
     async fn create_list_delete_addon_roundtrip() {
         let (server, ctx, token) = authenticated_server().await;
         let (h, v) = auth(&token);
+        // Serve the manifest locally so the test needs no network. The SDK
+        // response cache is process-wide and keyed by URL, so use a path no
+        // other test uses.
+        let manifest = httpmock::MockServer::start();
+        manifest.mock(|when, then| {
+            when.path("/roundtrip-addon/manifest.json");
+            then.status(200)
+                .json_body(json!({
+                    "id": "org.test.roundtrip",
+                    "name": "Test Cinemeta",
+                    "version": "1.0.0",
+                    "resources": ["catalog", "meta"],
+                    "types": ["movie", "series"],
+                    "catalogs": [
+                        { "type": "movie", "id": "top", "name": "Popular" }
+                    ]
+                }));
+        });
 
         // Record baseline count (migrations may seed default addons).
         let initial: Vec<AddonDto> = server
@@ -789,7 +955,7 @@ mod test {
             .json(&json!({
                 "preset": {
                     "kind": "stremio",
-                    "config": { "manifest_url": "https://v3-cinemeta.strem.io/manifest.json" }
+                    "config": { "manifest_url": manifest.url("/roundtrip-addon/manifest.json") }
                 },
                 "name": "Test Cinemeta",
                 "resources": ["catalog"],
@@ -883,5 +1049,236 @@ mod test {
             }))
             .await;
         resp.assert_status(http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn update_config_refreshes_derived_capabilities() {
+        let (server, _ctx, token) = authenticated_server().await;
+        let (h, v) = auth(&token);
+        let dir = std::env::temp_dir()
+            .to_string_lossy()
+            .to_string();
+
+        let created: AddonDto = server
+            .post("/addons")
+            .add_header(h.clone(), v.clone())
+            .json(&json!({
+                "preset": {
+                    "kind": "opendal-local",
+                    "config": { "paths": [dir.clone()], "media_kind": "movie" }
+                },
+                "name": "Local files"
+            }))
+            .await
+            .json();
+        assert!(
+            created
+                .types
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&MediaKind::Movie)
+        );
+
+        let updated: AddonDto = server
+            .post(&format!("/addons/{}", created.id))
+            .add_header(h, v)
+            .json(&json!({
+                "config": { "paths": [dir], "media_kind": "episode" }
+            }))
+            .await
+            .json();
+
+        assert!(
+            updated
+                .types
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&MediaKind::Series)
+        );
+        assert!(
+            !updated
+                .types
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&MediaKind::Movie)
+        );
+
+        let (h, v) = auth(&token);
+        let explicit: AddonDto = server
+            .post(&format!("/addons/{}", created.id))
+            .add_header(h, v)
+            .json(&json!({
+                "config": { "paths": [std::env::temp_dir()], "media_kind": "movie" },
+                "resources": ["stream"],
+                "types": ["series"]
+            }))
+            .await
+            .json();
+        assert_eq!(
+            explicit.resources,
+            vec![remux_sdks::stremio::ResourceType::Stream]
+        );
+        assert_eq!(explicit.types, Some(vec![MediaKind::Series]));
+
+        let (h, v) = auth(&token);
+        let explicit_empty: AddonDto = server
+            .post(&format!("/addons/{}", created.id))
+            .add_header(h, v)
+            .json(&json!({
+                "config": { "paths": [std::env::temp_dir()], "media_kind": "episode" },
+                "resources": [],
+                "types": []
+            }))
+            .await
+            .json();
+        assert!(
+            explicit_empty
+                .resources
+                .is_empty()
+        );
+        // Unticking every type is kept: none, not all.
+        assert_eq!(explicit_empty.types, Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn update_config_survives_unreachable_capability_manifest() {
+        let (server, ctx, token) = authenticated_server().await;
+        let (h, v) = auth(&token);
+        let now = Utc::now().naive_utc();
+        let mut addon = Addon {
+            id: Uuid::new_v4(),
+            name: "Unavailable manifest".to_string(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".to_string(),
+                config: json!({ "manifest_url": "http://127.0.0.1:1/manifest.json" })
+                    .into(),
+            },
+            resources: vec![],
+            types: None,
+            enabled: false,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: false,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        addon
+            .insert(
+                &ctx.0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let response = server
+            .post(&format!("/addons/{}", addon.id))
+            .add_header(h, v)
+            .json(&json!({
+                "name": "Updated while unavailable",
+                "config": { "manifest_url": "http://127.0.0.1:1/manifest.json" }
+            }))
+            .await;
+        response.assert_status_ok();
+
+        addon = Addon::get(
+            &ctx.0
+                .db,
+            addon.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(addon.name, "Updated while unavailable");
+        assert!(
+            !addon
+                .resources
+                .is_empty()
+        );
+        assert!(
+            addon
+                .types
+                .is_some_and(|types| !types.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn list_addons_does_not_refetch_unreachable_manifest() {
+        let (server, ctx, token) = authenticated_server().await;
+        let (h, v) = auth(&token);
+        let manifest = httpmock::MockServer::start();
+        // The SDK response cache is process-wide and keyed by URL, and httpmock
+        // reuses pooled servers, so this test needs a path no other test uses;
+        // otherwise a manifest another test cached would answer the probe.
+        let hits = manifest.mock(|when, then| {
+            when.path("/unreachable-manifest/manifest.json");
+            then.status(404);
+        });
+        let now = Utc::now().naive_utc();
+        let addon = Addon {
+            id: Uuid::new_v4(),
+            name: "Unreachable manifest".to_string(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".to_string(),
+                config: json!({ "manifest_url": manifest.url("/unreachable-manifest/manifest.json") })
+                    .into(),
+            },
+            resources: vec![],
+            types: None,
+            enabled: true,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: false,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        addon
+            .insert(
+                &ctx.0
+                    .db,
+            )
+            .await
+            .unwrap();
+        ctx.0
+            .addons
+            .reload(
+                &ctx.0
+                    .db,
+                &ctx.0
+                    .config,
+            )
+            .await
+            .unwrap();
+        let hits_after_load = hits.hits();
+        assert!(hits_after_load >= 1, "load should have probed the manifest");
+
+        for _ in 0..2 {
+            let list: Vec<AddonDto> = server
+                .get("/addons")
+                .add_header(h.clone(), v.clone())
+                .await
+                .json();
+            let dto = list
+                .iter()
+                .find(|a| a.id == addon.id)
+                .expect("addon listed despite unreachable manifest");
+            assert!(dto.manifest_unreachable);
+            assert!(
+                !dto.supported_resources
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            hits.hits(),
+            hits_after_load,
+            "listing addons must not issue manifest requests"
+        );
     }
 }

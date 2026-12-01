@@ -14,6 +14,7 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
         FilterRule::Genre { values, .. }
         | FilterRule::Certification { values, .. }
         | FilterRule::Tag { values, .. }
+        | FilterRule::CollectionTag { values, .. }
         | FilterRule::Studio { values, .. }
         | FilterRule::Country { values, .. }
         | FilterRule::OriginalLanguage { values, .. }
@@ -32,7 +33,9 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
             .collect(),
         FilterRule::MediaKind { values, .. } => values.clone(),
         FilterRule::Favorite { .. } => vec![],
+        FilterRule::Watchlist { .. } => vec![],
         FilterRule::Played { .. } => vec![],
+        FilterRule::Upcoming { .. } => vec![],
         _ => vec![],
     }
 }
@@ -43,6 +46,7 @@ fn is_set_field(key: &str) -> bool {
         "genre"
             | "certification"
             | "tag"
+            | "collection_tag"
             | "studio"
             | "country"
             | "original_language"
@@ -78,7 +82,7 @@ async fn fetch_suggestions(
                 Err(_) => vec![],
             }
         }
-        "tag" => match client
+        "tag" | "collection_tag" => match client
             .execute(GetTagSuggestions {
                 search_term: query.into(),
             })
@@ -163,7 +167,7 @@ async fn fetch_suggestions(
             }
             results
         }
-        "collection_id" => {
+        "collection_id" | "collection_member" => {
             let q_lower = query.to_lowercase();
             match client
                 .execute(remux_sdks::remux::GetItems(
@@ -183,16 +187,14 @@ async fn fetch_suggestions(
                     .items
                     .into_iter()
                     .filter(|item| {
-                        let promoted = item
-                            .remux
+                        // Group containers ("collection of collections") don't
+                        // belong in a collection-id list. Promoted status is
+                        // irrelevant here — a collection being featured on the
+                        // homepage doesn't stop it from being a valid filter
+                        // target — see #412.
+                        item.collection_type
                             .as_ref()
-                            .and_then(|r| r.promoted)
-                            .unwrap_or(false);
-                        let is_group = item
-                            .collection_type
-                            .as_ref()
-                            == Some(&remux_sdks::remux::CollectionType::Boxsets);
-                        !promoted && !is_group
+                            != Some(&remux_sdks::remux::CollectionType::Boxsets)
                     })
                     .filter(|item| {
                         item.name
@@ -235,8 +237,12 @@ fn field_label(key: &str) -> &'static str {
         "person" => "Person",
         "catalog" => "Catalog",
         "collection_id" => "Collection",
+        "collection_tag" => "Collection Tag",
+        "collection_member" => "Collection",
         "favorite" => "Favorite",
+        "watchlist" => "Watchlist",
         "played" => "Played",
+        "upcoming" => "Upcoming",
         "media_kind" => "Media Kind",
         _ => "",
     }
@@ -247,7 +253,10 @@ fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
         "year" | "rating_audience" | "rating_critic" => {
             vec![("eq", "is"), ("not_eq", "is not"), ("gt", ">"), ("lt", "<")]
         }
-        "parental_rating" | "has_trailer" | "favorite" | "played" => vec![],
+        "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
+        | "upcoming" => {
+            vec![]
+        }
         _ => vec![("is", "is"), ("is_not", "is not")],
     }
 }
@@ -320,6 +329,9 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Tag { op, values } => {
             ("tag".into(), set_op_str(op), values.join(", "))
         }
+        FilterRule::CollectionTag { op, values } => {
+            ("collection_tag".into(), set_op_str(op), values.join(", "))
+        }
         FilterRule::Studio { op, values } => {
             ("studio".into(), set_op_str(op), values.join(", "))
         }
@@ -362,8 +374,14 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Favorite { value } => {
             ("favorite".into(), String::new(), value.to_string())
         }
+        FilterRule::Watchlist { value } => {
+            ("watchlist".into(), String::new(), value.to_string())
+        }
         FilterRule::Played { value } => {
             ("played".into(), String::new(), value.to_string())
+        }
+        FilterRule::Upcoming { value } => {
+            ("upcoming".into(), String::new(), value.to_string())
         }
     }
 }
@@ -431,6 +449,10 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             op: set_op,
             values: set_values(),
         },
+        "collection_tag" => FilterRule::CollectionTag {
+            op: set_op,
+            values: set_values(),
+        },
         "studio" => FilterRule::Studio {
             op: set_op,
             values: set_values(),
@@ -453,14 +475,21 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         "catalog" => FilterRule::Catalog {
             op: set_op,
             catalog_ids: value_str
-                .split(", ")
+                .split(',')
                 .filter_map(|s| Uuid::parse_str(s.trim()).ok())
                 .collect(),
         },
         "collection_id" => FilterRule::CollectionId {
             op: set_op,
             ids: value_str
-                .split(", ")
+                .split(',')
+                .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+                .collect(),
+        },
+        "collection_member" => FilterRule::CollectionMember {
+            op: set_op,
+            collection_ids: value_str
+                .split(',')
                 .filter_map(|s| Uuid::parse_str(s.trim()).ok())
                 .collect(),
         },
@@ -471,7 +500,13 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         "favorite" => FilterRule::Favorite {
             value: value_str == "true",
         },
+        "watchlist" => FilterRule::Watchlist {
+            value: value_str == "true",
+        },
         "played" => FilterRule::Played {
+            value: value_str == "true",
+        },
+        "upcoming" => FilterRule::Upcoming {
             value: value_str == "true",
         },
         _ => FilterRule::Genre {
@@ -758,10 +793,15 @@ pub fn FilterRuleRow(
     rule: FilterRule,
     rules: Signal<Vec<FilterRule>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
 ) -> Element {
     let app_state = use_context::<AppState>();
+    let (field_val, op_val, value_val) = rule_to_raw(&rule);
+    let is_collection_id =
+        field_val == "collection_id" || field_val == "collection_member";
     let client_for_ratings = app_state.clone();
     let client_for_catalogs = app_state.clone();
+    let client_for_collections = app_state.clone();
     let mut parental_ratings: Signal<Vec<ParentalRating>> = use_signal(Vec::new);
     use_effect(move || {
         let client = client_for_ratings.clone();
@@ -809,16 +849,68 @@ pub fn FilterRuleRow(
         });
     });
 
-    let (field_val, op_val, value_val) = rule_to_raw(&rule);
+    // Eagerly fetch every collection's name so chips for an already-saved
+    // rule (a raw UUID with no label yet in the search-driven label_cache)
+    // render as a name immediately instead of a bare UUID. Only fetched for
+    // rows that actually need it — otherwise every rule row in the editor
+    // would fire this same request redundantly.
+    let mut collection_options: Signal<Vec<(String, String)>> = use_signal(Vec::new);
+    use_effect(move || {
+        if !is_collection_id {
+            return;
+        }
+        let client = client_for_collections.clone();
+        spawn(async move {
+            let Ok(r) = client
+                .execute(remux_sdks::remux::GetItems(
+                    remux_sdks::remux::GetItemsQuery {
+                        include_item_types: Some(vec![
+                            remux_sdks::remux::MediaType::BoxSet,
+                        ]),
+                        include_childless: Some(true),
+                        ..Default::default()
+                    },
+                ))
+                .await
+            else {
+                return;
+            };
+            let options = r
+                .items
+                .into_iter()
+                // Group containers ("collection of collections") aren't
+                // selectable collection targets — same exclusion as the
+                // search picker in fetch_suggestions.
+                .filter(|item| {
+                    item.collection_type
+                        .as_ref()
+                        != Some(&remux_sdks::remux::CollectionType::Boxsets)
+                })
+                .filter_map(|item| {
+                    item.name
+                        .map(|n| {
+                            (
+                                n,
+                                item.id
+                                    .to_string(),
+                            )
+                        })
+                })
+                .collect();
+            collection_options.set(options);
+        });
+    });
+
     let ops = ops_for_field(&field_val);
     let is_trailer = field_val == "has_trailer";
     let is_parental_rating = field_val == "parental_rating";
     let is_catalog = field_val == "catalog";
-    let is_collection_id = field_val == "collection_id";
-    let is_favorite = field_val == "favorite";
-    let is_watched = field_val == "played";
+    // Yes/No fields: one rule per field, no operator.
+    let boolean_field = ["favorite", "watchlist", "played", "upcoming"]
+        .into_iter()
+        .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
-    let hide_operator = is_trailer || is_parental_rating || is_favorite || is_watched;
+    let hide_operator = is_trailer || is_parental_rating || boolean_field.is_some();
 
     let fv1 = field_val.clone();
     let fv2 = field_val.clone();
@@ -867,8 +959,12 @@ pub fn FilterRuleRow(
             .collect()
     };
 
+    let current_field = field_val.clone();
     let show_field = move |key: &'static str| {
-        allowed_fields.is_empty() || allowed_fields.contains(&key)
+        (allowed_fields.is_empty() || allowed_fields.contains(&key))
+            // A hidden field stays selectable on a rule that already uses it,
+            // so an old rule doesn't silently show as another field.
+            && (!hidden_fields.contains(&key) || current_field == key)
     };
 
     let field_style = if hide_operator {
@@ -901,9 +997,19 @@ pub fn FilterRuleRow(
                 if show_field("original_language") { option { value: "original_language", selected: field_val == "original_language", { field_label("original_language") } } }
                 if show_field("person")          { option { value: "person",           selected: field_val == "person",           { field_label("person") } } }
                 if show_field("catalog")         { option { value: "catalog",          selected: field_val == "catalog",          { field_label("catalog") } } }
+                // "collection_id" matches a *collection's own id* — used both to pick
+                // which collections belong in a group container, and (server-side, as
+                // the one deliberate exception to "policy filters don't touch container
+                // queries") to hide specific collections from a user's browse views.
+                // It never filters content items, so a hidden collection's members
+                // stay visible everywhere else they'd otherwise appear.
                 if show_field("collection_id")   { option { value: "collection_id",    selected: field_val == "collection_id",    { field_label("collection_id") } } }
+                // "collection_tag" is the same, matching a collection by its own tags.
+                if show_field("collection_tag")  { option { value: "collection_tag",   selected: field_val == "collection_tag",   { field_label("collection_tag") } } }
                 if show_field("favorite")        { option { value: "favorite",         selected: field_val == "favorite",         { field_label("favorite") } } }
+                if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
+                if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
             }
             if !hide_operator {
@@ -990,33 +1096,21 @@ pub fn FilterRuleRow(
                 }
             } else if is_collection_id {
                 ChipInput {
-                    field_key: "collection_id".to_string(),
+                    field_key: field_val.clone(),
                     op_val: op_val.clone(),
                     values: rule_values(&rule),
                     idx,
                     rules,
+                    value_labels: Some(collection_options),
                 }
-            } else if is_favorite {
+            } else if let Some(field) = boolean_field {
                 select {
                     class: "select-input",
                     style: "flex:2 1 130px;min-width:130px",
                     value: "{value_val}",
                     onchange: move |e| {
                         if let Some(row) = rules.write().get_mut(idx) {
-                            *row = raw_to_rule("favorite", "", &e.value());
-                        }
-                    },
-                    option { value: "true",  selected: value_val == "true",  "Yes" }
-                    option { value: "false", selected: value_val == "false", "No" }
-                }
-            } else if is_watched {
-                select {
-                    class: "select-input",
-                    style: "flex:2 1 130px;min-width:130px",
-                    value: "{value_val}",
-                    onchange: move |e| {
-                        if let Some(row) = rules.write().get_mut(idx) {
-                            *row = raw_to_rule("played", "", &e.value());
+                            *row = raw_to_rule(field, "", &e.value());
                         }
                     },
                     option { value: "true",  selected: value_val == "true",  "Yes" }
@@ -1098,6 +1192,7 @@ fn FilterGroupRow(
     group: FilterGroup,
     groups: Signal<Vec<FilterGroup>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
 ) -> Element {
     let default_new_rule = if let Some(&first) = allowed_fields.first() {
         let default_op = ops_for_field(first)
@@ -1190,6 +1285,7 @@ fn FilterGroupRow(
                             rule: rule.clone(),
                             rules,
                             allowed_fields: allowed_fields.clone(),
+                            hidden_fields: hidden_fields.clone(),
                         }
                     }
                 }
@@ -1213,6 +1309,8 @@ pub fn FilterRuleEditor(
     match_mode: Signal<FilterMatchMode>,
     groups: Signal<Vec<FilterGroup>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
+    #[props(default = "Media Filters")] title: &'static str,
 ) -> Element {
     let has_multiple = groups
         .read()
@@ -1224,7 +1322,7 @@ pub fn FilterRuleEditor(
 
             // Header: title + group combiner (only shown when >1 group)
             div { style: "display:flex;align-items:center;justify-content:space-between;margin-bottom:10px",
-                label { class: "field-label", style: "margin:0", "Media Filters" }
+                label { class: "field-label", style: "margin:0", "{title}" }
                 if has_multiple {
                     div { style: "display:flex;align-items:center;gap:6px",
                         span { style: "font-size:0.8rem;color:var(--text-muted)", "Combine groups" }
@@ -1251,6 +1349,7 @@ pub fn FilterRuleEditor(
                         group,
                         groups,
                         allowed_fields: allowed_fields.clone(),
+                        hidden_fields: hidden_fields.clone(),
                     }
                 }
             }
@@ -1263,6 +1362,57 @@ pub fn FilterRuleEditor(
                     groups.write().push(FilterGroup::default());
                 },
                 "+ Add group"
+            }
+        }
+    }
+}
+
+/// A flat list of collection rules ("collection is / is not ..."). Unlike media
+/// filters these never touch media items. For a user policy the server reads
+/// every collection rule regardless of grouping, so one flat list is enough.
+/// `fields` lists the rule fields offered; the first is used for a new rule.
+#[component]
+pub fn CollectionRuleEditor(
+    rules: Signal<Vec<FilterRule>>,
+    hint: &'static str,
+    #[props(default = vec!["collection_id"])] fields: Vec<&'static str>,
+) -> Element {
+    let new_field = fields
+        .first()
+        .copied()
+        .unwrap_or("collection_id");
+    let default_op = ops_for_field("collection_id")
+        .first()
+        .map(|(v, _)| *v)
+        .unwrap_or("");
+    rsx! {
+        div {
+            style: "background:var(--bg);border:1px solid var(--border);border-left:3px solid var(--info);border-radius:8px;padding:12px 14px",
+            label { class: "field-label", style: "margin:0 0 4px", "Collection Filters" }
+            p { class: "field-hint", style: "margin:0 0 10px", "{hint}" }
+            div { style: "display:flex;flex-direction:column;gap:0",
+                for (idx, rule) in rules.read().iter().enumerate() {
+                    div { key: "{idx}",
+                        if idx > 0 {
+                            div { style: "height:1px;background:var(--border);margin:6px 0;opacity:0.5" }
+                        }
+                        FilterRuleRow {
+                            idx,
+                            rule: rule.clone(),
+                            rules,
+                            allowed_fields: fields.clone(),
+                        }
+                    }
+                }
+            }
+            button {
+                r#type: "button",
+                class: "btn btn-ghost",
+                style: "font-size:0.82rem;margin-top:6px",
+                onclick: move |_| {
+                    rules.write().push(raw_to_rule(new_field, default_op, ""));
+                },
+                "+ Add rule"
             }
         }
     }

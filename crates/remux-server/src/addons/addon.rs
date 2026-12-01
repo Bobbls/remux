@@ -14,6 +14,9 @@ pub struct CatalogState {
     pub max_items: Option<i64>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog (items and order).
+    #[serde(default)]
+    pub collection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -25,9 +28,9 @@ pub struct Addon {
     #[sqlx(json)]
     pub resources: Vec<remux_sdks::stremio::ResourceType>,
     /// Content types the user has enabled for this addon (e.g. `"movie"`, `"series"`).
-    /// Empty means all types are enabled.
+    /// `None` means every type the addon supports, empty means none.
     #[sqlx(json)]
-    pub types: Vec<MediaKind>,
+    pub types: Option<Vec<MediaKind>>,
     pub enabled: bool,
     pub priority: i64,
     pub created_at: NaiveDateTime,
@@ -38,11 +41,16 @@ pub struct Addon {
     /// Set to false for per-user-only addons that must be explicitly assigned.
     pub is_default: bool,
     pub http_redirect_stream: bool,
+    /// OpenDAL only: allow on-demand subtitle extraction, which reads the
+    /// whole file over the network.
+    pub subtitle_extraction: bool,
+    /// OpenDAL only: ffprobe new and changed files during index scans.
+    pub probe_on_scan: bool,
     #[sqlx(json)]
     pub service_filter: Vec<String>,
 }
 
-const ADDON_COLS: &str = "id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, service_filter";
+const ADDON_COLS: &str = "id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, service_filter";
 
 impl Addon {
     pub async fn list(db: &SqlitePool) -> Result<Vec<Self>> {
@@ -67,8 +75,8 @@ impl Addon {
     pub async fn insert(&self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             "INSERT INTO addons \
-             (id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, service_filter) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             (id, name, preset, resources, types, enabled, priority, created_at, updated_at, system, is_default, http_redirect_stream, subtitle_extraction, probe_on_scan, service_filter) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )
         .bind(self.id)
         .bind(&self.name)
@@ -82,6 +90,8 @@ impl Addon {
         .bind(self.system)
         .bind(self.is_default)
         .bind(self.http_redirect_stream)
+        .bind(self.subtitle_extraction)
+        .bind(self.probe_on_scan)
         .bind(sqlx::types::Json(&self.service_filter))
         .execute(db)
         .await?;
@@ -93,7 +103,8 @@ impl Addon {
             "UPDATE addons \
              SET name = ?2, preset = ?3, resources = ?4, types = ?5, \
                  enabled = ?6, priority = ?7, updated_at = ?8, is_default = ?9, \
-                 http_redirect_stream = ?10, service_filter = ?11 \
+                 http_redirect_stream = ?10, service_filter = ?11, \
+                 subtitle_extraction = ?12, probe_on_scan = ?13 \
              WHERE id = ?1",
         )
         .bind(self.id)
@@ -107,6 +118,8 @@ impl Addon {
         .bind(self.is_default)
         .bind(self.http_redirect_stream)
         .bind(sqlx::types::Json(&self.service_filter))
+        .bind(self.subtitle_extraction)
+        .bind(self.probe_on_scan)
         .execute(db)
         .await?;
         Ok(())

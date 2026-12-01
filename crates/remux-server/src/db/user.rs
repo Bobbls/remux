@@ -1,11 +1,10 @@
 use super::{FilterResult, QueryBuilderExt, Settings};
 use crate::{
-    IntoApiError, OptionExt, ResultExt,
-    api::{ScrollDirection, SortOrder},
+    IntoApiError, OptionExt,
+    api::{ScrollDirection, SortOrder, UpdateUserItemDataDto},
     common::get_uuid,
-    sdks,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use argon2::{
     Argon2,
     password_hash::{
@@ -136,7 +135,18 @@ impl User {
         id: &Uuid,
         config: &crate::api::UserConfiguration,
     ) -> Result<()> {
-        let json = sqlx::types::Json(config.clone());
+        let mut config = config.clone();
+        if config
+            .remux
+            .is_none()
+        {
+            let stored = Self::get_by_id(db, id)
+                .await?
+                .and_then(|u| u.configuration)
+                .map(|c| c.0);
+            config.keep_remux_extension_from(stored.as_ref());
+        }
+        let json = sqlx::types::Json(config);
         sqlx::query(r#"UPDATE users SET configuration = ?1 WHERE id = ?2"#)
             .bind(&json)
             .bind(id)
@@ -203,7 +213,7 @@ impl User {
     }
 
     pub fn new_with_password(
-        key: String,
+        _key: String,
         username: String,
         password: &str,
         aio_url: Option<String>,
@@ -544,17 +554,48 @@ impl MediaIdRaw {
             MediaKind::Album => self
                 .external_ids
                 .deezer_album
-                .map(|id| id.to_string()),
+                .map(|id| id.to_string())
+                .or_else(|| {
+                    self.external_ids
+                        .youtube_id
+                        .clone()
+                }),
             MediaKind::Track => self
                 .external_ids
                 .deezer_track
-                .map(|id| id.to_string()),
+                .map(|id| id.to_string())
+                .or_else(|| {
+                    self.external_ids
+                        .youtube_id
+                        .clone()
+                }),
             MediaKind::Person => self
                 .external_ids
                 .tmdb
                 .map(|id| id.to_string()),
             _ => None,
         }
+    }
+
+    /// A compact `"{kind}:{canonical}[:{season}[:{episode}]]"` identity
+    /// string — what `user_media_state.media_raw` actually stores and is
+    /// matched on.
+    ///
+    /// Deliberately not the full JSON of `self`: two writers that each know
+    /// only a *subset* of an item's external ids (e.g. Jellyfin import,
+    /// which only ever sees Imdb/Tmdb/Tvdb, never a Stremio-sourced item's
+    /// `custom_stremio_id`) would serialize to different JSON even when
+    /// they agree on the canonical id — silently failing to match on exact
+    /// string equality. This string only encodes what `canonical()` already
+    /// reduced everything to, so any two callers that agree on the winning
+    /// id (and, for Season/Episode, the position) always match.
+    pub fn identity_key(&self) -> Option<String> {
+        let canonical = self.canonical()?;
+        Some(match (self.season, self.episode) {
+            (Some(s), Some(e)) => format!("{}:{canonical}:{s}:{e}", self.kind),
+            (Some(s), None) => format!("{}:{canonical}:{s}", self.kind),
+            _ => format!("{}:{canonical}", self.kind),
+        })
     }
 }
 
@@ -589,7 +630,12 @@ pub struct UserMediaStateFilter {
     pub media_id: Option<Vec<Uuid>>,
     pub played: Option<bool>,
     pub favorite: Option<bool>,
+    pub watchlist: Option<bool>,
+    pub ignored: Option<bool>,
     pub resumable: Option<bool>,
+    /// Jellyfin's `IsLiked`: `true` keeps items rated at or above
+    /// [`UserRating::LIKE_THRESHOLD`], `false` keeps every other item.
+    pub liked: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -853,6 +899,38 @@ mod watch_history_tests {
 }
 
 impl UserMediaState {
+    /// The rows `user_id` already has for `media_ids`, keyed by media id. A
+    /// cheap first look for bulk writers: it skips the identity match
+    /// [`Self::get_or_new`] does, so a missing entry is not proof of no state.
+    pub async fn get_many_by_media_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>> {
+        let mut out = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT * FROM user_media_state WHERE user_id = ",
+            );
+            qb.push_bind(user_id);
+            qb.push(" AND media_id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<Self> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (row.media_id, row)),
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_user_and_media(
         db: &SqlitePool,
         user: &User,
@@ -869,6 +947,205 @@ impl UserMediaState {
         Ok(row)
     }
 
+    /// Moves every user's state of `old_id` to the episode `new` it was
+    /// renumbered to, under `new`'s identity: keeping the old one would let
+    /// `remap_orphaned_for` hand it to whatever episode takes the old number.
+    pub async fn move_rows(
+        db: &SqlitePool,
+        old_id: Uuid,
+        new: &super::Media,
+        series_ext: &super::ExternalIds,
+    ) -> Result<()> {
+        let media_raw = new
+            .identity_raw(Some(series_ext))
+            .identity_key();
+        let rows: Vec<Self> =
+            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
+                .bind(old_id)
+                .fetch_all(db)
+                .await?;
+        for row in rows {
+            let user_id = row.user_id;
+            let row = Self {
+                media_raw: media_raw.clone(),
+                ..row
+            };
+            Self::merge_rows(db, user_id, row, new.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves `old_row` (currently sitting under some other `media_id`) onto
+    /// `new_media_id` for `user_id`. A row can already exist there too — the
+    /// user interacted with the reimported item before this row got
+    /// remapped — in which case blindly overwriting either side with the
+    /// other loses data (and a plain UPDATE would violate the
+    /// `(user_id, media_id)` primary key). Instead: favourites/play counts
+    /// are monotonic (OR / MAX — they should never regress), everything
+    /// else defers to whichever side has the more recent `last_played_at`.
+    /// Runs in a transaction so the delete+upsert can't interleave with a
+    /// concurrent write to either row.
+    async fn merge_rows(
+        db: &SqlitePool,
+        user_id: Uuid,
+        old_row: Self,
+        new_media_id: Uuid,
+    ) -> Result<Self> {
+        let mut tx = db
+            .begin()
+            .await?;
+
+        let existing: Option<Self> = sqlx::query_as(
+            "SELECT * FROM user_media_state WHERE user_id = ? AND media_id = ?",
+        )
+        .bind(user_id)
+        .bind(new_media_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let merged = match existing {
+            None => Self {
+                media_id: new_media_id,
+                ..old_row.clone()
+            },
+            Some(existing) => {
+                let (primary, other) =
+                    if existing.last_played_at >= old_row.last_played_at {
+                        (&existing, &old_row)
+                    } else {
+                        (&old_row, &existing)
+                    };
+                Self {
+                    user_id,
+                    media_id: new_media_id,
+                    media_raw: primary
+                        .media_raw
+                        .clone()
+                        .or_else(|| {
+                            other
+                                .media_raw
+                                .clone()
+                        }),
+                    stream_id: primary
+                        .stream_id
+                        .or(other.stream_id),
+                    favorite: existing.favorite || old_row.favorite,
+                    watchlist: existing.watchlist || old_row.watchlist,
+                    ignored: existing.ignored || old_row.ignored,
+                    watchlisted_at: match (
+                        existing.watchlisted_at,
+                        old_row.watchlisted_at,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    },
+                    play_count: existing
+                        .play_count
+                        .max(old_row.play_count),
+                    played_at: existing
+                        .played_at
+                        .max(old_row.played_at),
+                    playback_position: primary.playback_position,
+                    last_played_at: existing
+                        .last_played_at
+                        .max(old_row.last_played_at),
+                    subtitle_idx: primary.subtitle_idx,
+                    audio_idx: primary.audio_idx,
+                    audio_lang: primary
+                        .audio_lang
+                        .clone()
+                        .or_else(|| {
+                            other
+                                .audio_lang
+                                .clone()
+                        }),
+                    audio_lang_at: primary
+                        .audio_lang_at
+                        .or(other.audio_lang_at),
+                    subtitle_lang: primary
+                        .subtitle_lang
+                        .clone()
+                        .or_else(|| {
+                            other
+                                .subtitle_lang
+                                .clone()
+                        }),
+                    subtitle_lang_at: primary
+                        .subtitle_lang_at
+                        .or(other.subtitle_lang_at),
+                    rating: primary
+                        .rating
+                        .or(other.rating),
+                }
+            }
+        };
+
+        if old_row.media_id != new_media_id {
+            sqlx::query(
+                "DELETE FROM user_media_state WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(user_id)
+            .bind(old_row.media_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO user_media_state (
+                user_id, media_id, media_raw, stream_id, favorite, play_count,
+                played_at, playback_position, last_played_at, subtitle_idx, audio_idx, rating,
+                watchlist, ignored, watchlisted_at, audio_lang, audio_lang_at,
+                subtitle_lang, subtitle_lang_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            ON CONFLICT(user_id, media_id) DO UPDATE SET
+                media_raw = excluded.media_raw,
+                stream_id = excluded.stream_id,
+                favorite = excluded.favorite,
+                play_count = excluded.play_count,
+                played_at = excluded.played_at,
+                playback_position = excluded.playback_position,
+                last_played_at = excluded.last_played_at,
+                subtitle_idx = excluded.subtitle_idx,
+                audio_idx = excluded.audio_idx,
+                rating = excluded.rating,
+                watchlist = excluded.watchlist,
+                ignored = excluded.ignored,
+                watchlisted_at = excluded.watchlisted_at,
+                audio_lang = excluded.audio_lang,
+                audio_lang_at = excluded.audio_lang_at,
+                subtitle_lang = excluded.subtitle_lang,
+                subtitle_lang_at = excluded.subtitle_lang_at
+            "#,
+        )
+        .bind(merged.user_id)
+        .bind(merged.media_id)
+        .bind(&merged.media_raw)
+        .bind(merged.stream_id)
+        .bind(merged.favorite)
+        .bind(merged.play_count)
+        .bind(merged.played_at)
+        .bind(merged.playback_position)
+        .bind(merged.last_played_at)
+        .bind(merged.subtitle_idx)
+        .bind(merged.audio_idx)
+        .bind(merged.rating)
+        .bind(merged.watchlist)
+        .bind(merged.ignored)
+        .bind(merged.watchlisted_at)
+        .bind(&merged.audio_lang)
+        .bind(merged.audio_lang_at)
+        .bind(&merged.subtitle_lang)
+        .bind(merged.subtitle_lang_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit()
+            .await?;
+        Ok(merged)
+    }
+
     pub async fn get_or_new(
         db: &SqlitePool,
         user: &User,
@@ -881,44 +1158,68 @@ impl UserMediaState {
         all_ids.push(media.id);
         all_ids.extend(super::Media::ext_id_uuid_candidates(media));
 
-        let placeholders = all_ids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT * FROM user_media_state \
-             WHERE user_id = ? AND media_id IN ({placeholders}) \
-             ORDER BY (media_id = ?) DESC LIMIT 1"
-        );
-        let mut q = sqlx::query_as::<_, Self>(&sql).bind(user.id);
-        for uuid in &all_ids {
-            q = q.bind(*uuid);
-        }
-        q = q.bind(media.id);
-
-        if let Some(mut row) = q
+        if let Some(ref raw_json) = media_raw_json {
+            if let Some(row) = sqlx::query_as::<_, Self>(
+                "SELECT * FROM user_media_state WHERE user_id = ? AND media_raw = ? LIMIT 1",
+            )
+            .bind(user.id)
+            .bind(raw_json)
             .fetch_optional(db)
             .await?
-        {
-            if row.media_id != media.id {
-                sqlx::query(
-                    "UPDATE user_media_state SET media_id = ? WHERE user_id = ? AND media_id = ?",
-                )
-                .bind(media.id)
-                .bind(user.id)
-                .bind(row.media_id)
-                .execute(db)
-                .await
-                .ok();
-                row.media_id = media.id;
+            {
+                if row.media_id != media.id {
+                    return Self::merge_rows(db, user.id, row, media.id).await;
+                }
+                return Ok(row);
             }
+
+            // media_raw found nothing, but a row can already exist for this
+            // exact (user_id, media_id) with a stale/missing media_raw — e.g.
+            // written before this scheme existed, or before backfill ran.
+            // Without this, save() would upsert a blank state over it.
+            if let Some(mut row) = sqlx::query_as::<_, Self>(
+                "SELECT * FROM user_media_state WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(user.id)
+            .bind(media.id)
+            .fetch_optional(db)
+            .await?
+            {
+                if row
+                    .media_raw
+                    .is_none()
+                {
+                    row.media_raw = media_raw_json;
+                }
+                return Ok(row);
+            }
+
+            return Ok(Self {
+                user_id: user.id,
+                media_id: media.id,
+                media_raw: media_raw_json,
+                ..Default::default()
+            });
+        }
+
+        // No external identity anywhere in the ancestry (item and — for
+        // Season/Episode — its series both lack one). Nothing to reattach by;
+        // the only sane match is the exact id this call was made with.
+        if let Some(row) = sqlx::query_as::<_, Self>(
+            "SELECT * FROM user_media_state WHERE user_id = ? AND media_id = ?",
+        )
+        .bind(user.id)
+        .bind(media.id)
+        .fetch_optional(db)
+        .await?
+        {
             return Ok(row);
         }
 
         Ok(Self {
             user_id: user.id,
             media_id: media.id,
+            media_raw: None,
             ..Default::default()
         })
     }
@@ -929,6 +1230,9 @@ impl UserMediaState {
     /// * `position_ticks` – current playback position in 100-nanosecond ticks.
     /// * `audio_idx` / `subtitle_idx` – stream selections to remember; pass
     ///   `None` to leave existing values unchanged.
+    /// * `source_id` – the media source those selections were made on. An
+    ///   index means nothing in another release, so a change of source drops
+    ///   the index of the other kind that this report leaves unchanged.
     /// * `runtime_seconds` – when `Some`, the 90 % "mark as watched" threshold
     ///   is applied. Pass `None` for progress updates (no watched-check) and
     ///   `Some(media.runtime)` for stop events.
@@ -939,12 +1243,28 @@ impl UserMediaState {
         position_ticks: i64,
         audio_idx: Option<i64>,
         subtitle_idx: Option<i64>,
+        source_id: Option<Uuid>,
         runtime_seconds: Option<i64>,
     ) -> Result<()> {
         let mut ms = Self::get_or_new(db, user, media).await?;
         let position_seconds = position_ticks / 10_000_000;
-        ms.playback_position = position_seconds;
+        // Only what is stored is cleared for live TV. The reported position
+        // still decides completion below, as in Jellyfin's `UpdatePlayState`.
+        ms.playback_position = if media
+            .kind
+            .supports_position_resume()
+        {
+            position_seconds
+        } else {
+            0
+        };
 
+        if (audio_idx.is_some() || subtitle_idx.is_some()) && ms.stream_id != source_id
+        {
+            ms.stream_id = source_id;
+            ms.audio_idx = None;
+            ms.subtitle_idx = None;
+        }
         if let Some(idx) = audio_idx {
             ms.audio_idx = Some(idx);
         }
@@ -979,13 +1299,112 @@ impl UserMediaState {
         Ok(())
     }
 
+    /// The languages `user_id` last chose, for resolving the default tracks
+    /// of `media_id`: its own row's when it has one, else those of the most
+    /// recently played row that has one. Audio and subtitles each look on
+    /// their own, so a title never chosen subtitles for still follows the
+    /// user's last subtitle choice.
+    pub async fn remembered_languages(
+        db: &SqlitePool,
+        user_id: &Uuid,
+        media_id: &Uuid,
+    ) -> remux_sdks::remux::RememberedLanguages {
+        let audio =
+            Self::remembered_language(db, user_id, media_id, "audio_lang").await;
+        let subtitle =
+            Self::remembered_language(db, user_id, media_id, "subtitle_lang").await;
+        remux_sdks::remux::RememberedLanguages {
+            audio: audio
+                .as_deref()
+                .and_then(remux_sdks::remux::lang_to_two_letter),
+            subtitle: subtitle
+                .as_deref()
+                .and_then(remux_sdks::remux::RememberedSubtitle::parse),
+            indexes_source: None,
+        }
+    }
+
+    /// The remembered audio and subtitle indexes with the media source they
+    /// were picked on. Indexes saved without their source are left out: they
+    /// may come from any release of the title and point at another language
+    /// in this one.
+    pub fn remembered_indexes(&self) -> (Option<i64>, Option<i64>, Option<Uuid>) {
+        match self.stream_id {
+            Some(source) => (self.audio_idx, self.subtitle_idx, Some(source)),
+            None => (None, None, None),
+        }
+    }
+
+    /// `column` is one of this module's own column names, never user input.
+    async fn remembered_language(
+        db: &SqlitePool,
+        user_id: &Uuid,
+        media_id: &Uuid,
+        column: &'static str,
+    ) -> Option<String> {
+        use crate::errors::LogErr;
+        let own: Option<Option<String>> = sqlx::query_scalar(&format!(
+            "SELECT {column} FROM user_media_state WHERE user_id = ?1 AND media_id = ?2"
+        ))
+        .bind(user_id)
+        .bind(media_id)
+        .fetch_optional(db)
+        .await
+        .log_err("failed to read the item's remembered language")
+        .ok()
+        .flatten();
+        if let Some(own) = own.flatten() {
+            return Some(own);
+        }
+        sqlx::query_scalar(&format!(
+            "SELECT {column} FROM user_media_state \
+             WHERE user_id = ?1 AND {column} IS NOT NULL \
+             ORDER BY {column}_at DESC LIMIT 1"
+        ))
+        .bind(user_id)
+        .fetch_optional(db)
+        .await
+        .log_err("failed to read the user's last chosen language")
+        .ok()
+        .flatten()
+    }
+
+    /// Record the languages the user just chose on `media`. `None` leaves that
+    /// side as it was.
+    pub async fn remember_languages(
+        db: &SqlitePool,
+        user: &User,
+        media: &super::Media,
+        audio: Option<&str>,
+        subtitle: Option<&remux_sdks::remux::RememberedSubtitle>,
+    ) -> Result<()> {
+        if audio.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        let mut ms = Self::get_or_new(db, user, media).await?;
+        let now = chrono::Utc::now().naive_utc();
+        if let Some(audio) = audio {
+            ms.audio_lang = Some(audio.to_string());
+            ms.audio_lang_at = Some(now);
+        }
+        if let Some(subtitle) = subtitle {
+            ms.subtitle_lang_at = Some(now);
+            ms.subtitle_lang = Some(
+                subtitle
+                    .as_stored()
+                    .to_string(),
+            );
+        }
+        ms.save(db)
+            .await
+    }
+
     pub async fn save(&self, db: &SqlitePool) -> Result<()> {
         debug!(
             "Saving user media state for user {} and media_id {}",
             self.user_id, self.media_id
         );
 
-        let now = chrono::Utc::now().naive_utc();
         sqlx::query(
             r#"
             INSERT INTO user_media_state (
@@ -1023,7 +1442,7 @@ impl UserMediaState {
         .bind(self.play_count)
         .bind(self.played_at)
         .bind(self.playback_position)
-        .bind(now)
+        .bind(self.last_played_at)
         .bind(self.subtitle_idx)
         .bind(self.audio_idx)
         .execute(db)
@@ -1065,6 +1484,14 @@ impl UserMediaState {
             if let Some(favorite) = &filter.favorite {
                 qb.push(" AND favorite = ")
                     .push_bind(favorite);
+            }
+            if let Some(watchlist) = &filter.watchlist {
+                qb.push(" AND watchlist = ")
+                    .push_bind(watchlist);
+            }
+            if let Some(ignored) = &filter.ignored {
+                qb.push(" AND ignored = ")
+                    .push_bind(ignored);
             }
         }
 
@@ -1174,10 +1601,8 @@ impl JellyfinDisplayPrefs {
             r#"
             INSERT INTO jellyfin_display_prefs (id, user_id, client, data)
             VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                user_id = excluded.user_id,
-                client  = excluded.client,
-                data    = excluded.data
+            ON CONFLICT(id, user_id, client) DO UPDATE SET
+                data = excluded.data
             "#,
         )
         .bind(&self.id)

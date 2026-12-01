@@ -13,6 +13,8 @@ use super::{
 };
 use crate::{AppContext, db, iptv};
 
+const IPTV_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 // ---------------------------------------------------------------------------
 // IptvM3uPreset
 // ---------------------------------------------------------------------------
@@ -59,6 +61,9 @@ impl AddonPreset for IptvM3uPreset {
                     default: None,
                     kind: AddonOptionType::Url,
                 },
+                enable_new_channels_option(),
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
             ],
         }
     }
@@ -78,6 +83,7 @@ impl AddonPreset for IptvM3uPreset {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let new_channels = NewChannels::from_cfg(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
@@ -88,6 +94,7 @@ impl AddonPreset for IptvM3uPreset {
             is_xtream: false,
             sync_vod: false,
             sync_series: false,
+            new_channels,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -153,6 +160,17 @@ impl AddonPreset for IptvXstreamPreset {
                     kind: AddonOptionType::Password,
                 },
                 AddonOption {
+                    id: "epg_url".to_string(),
+                    name: "EPG URL".to_string(),
+                    description: Some(
+                        "Optional XMLTV EPG URL. Leave empty to use the provider's own guide (xmltv.php)."
+                            .to_string(),
+                    ),
+                    required: false,
+                    default: None,
+                    kind: AddonOptionType::Url,
+                },
+                AddonOption {
                     id: "sync_vod".to_string(),
                     name: "Import VOD movies".to_string(),
                     description: Some("Fetch and import VOD movies from this provider.".to_string()),
@@ -168,6 +186,9 @@ impl AddonPreset for IptvXstreamPreset {
                     default: Some(serde_json::Value::Bool(false)),
                     kind: AddonOptionType::Boolean,
                 },
+                enable_new_channels_option(),
+                enable_new_channels_groups_option(),
+                enable_new_channels_skip_groups_option(),
             ],
         }
     }
@@ -194,22 +215,28 @@ impl AddonPreset for IptvXstreamPreset {
             .ok_or_else(|| anyhow::anyhow!("iptv-xtream: password is required"))?
             .to_string();
 
+        let epg_url = cfg["epg_url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let sync_vod = cfg["sync_vod"]
             .as_bool()
             .unwrap_or(false);
         let sync_series = cfg["sync_series"]
             .as_bool()
             .unwrap_or(false);
+        let new_channels = NewChannels::from_cfg(cfg);
 
         let addon = Arc::new(IptvAddon {
             addon_id,
             m3u_url: server_url,
-            epg_url: None,
+            epg_url,
             xtream_username: Some(username),
             xtream_password: Some(password),
             is_xtream: true,
             sync_vod,
             sync_series,
+            new_channels,
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -228,16 +255,138 @@ inventory::submit! {
 // Shared runtime
 // ---------------------------------------------------------------------------
 
+fn enable_new_channels_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels".to_string(),
+        name: "Enable new channels".to_string(),
+        description: Some(
+            "Import new channels as enabled instead of disabled. Channels that \
+             are already imported keep their current state."
+                .to_string(),
+        ),
+        required: false,
+        default: Some(serde_json::Value::Bool(false)),
+        kind: AddonOptionType::Boolean,
+    }
+}
+
+fn enable_new_channels_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_groups".to_string(),
+        name: "Only enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, only new channels whose group matches \
+             one of these are enabled. `*` matches any text, e.g. `Sports*`. \
+             Not case-sensitive. Leave empty for every group."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+fn enable_new_channels_skip_groups_option() -> AddonOption {
+    AddonOption {
+        id: "enable_new_channels_skip_groups".to_string(),
+        name: "Never enable new channels in these groups".to_string(),
+        description: Some(
+            "With Enable new channels on, new channels whose group matches one \
+             of these stay disabled, e.g. `Adult*`. Not case-sensitive."
+                .to_string(),
+        ),
+        required: false,
+        default: None,
+        kind: AddonOptionType::StringList,
+    }
+}
+
+/// Which live channels are saved enabled the first time they are imported:
+/// the `enable_new_channels` switch, narrowed by optional group patterns.
+#[derive(Debug)]
+pub(crate) struct NewChannels {
+    enabled: bool,
+    groups: Vec<GroupPattern>,
+    skip_groups: Vec<GroupPattern>,
+}
+
+impl NewChannels {
+    fn from_cfg(cfg: &serde_json::Value) -> Self {
+        Self {
+            enabled: cfg["enable_new_channels"]
+                .as_bool()
+                .unwrap_or(false),
+            groups: GroupPattern::list(&cfg["enable_new_channels_groups"]),
+            skip_groups: GroupPattern::list(&cfg["enable_new_channels_skip_groups"]),
+        }
+    }
+
+    /// Without group patterns this is just the switch. A channel without a
+    /// group matches no pattern, so it is only enabled when the include list
+    /// is empty.
+    fn enables(&self, group: Option<&str>) -> bool {
+        let matches = |patterns: &[GroupPattern]| {
+            group.is_some_and(|g| {
+                patterns
+                    .iter()
+                    .any(|p| p.matches(g))
+            })
+        };
+        self.enabled
+            && (self
+                .groups
+                .is_empty()
+                || matches(&self.groups))
+            && !matches(&self.skip_groups)
+    }
+}
+
+/// A group name matched case-insensitively as a whole, where `*` stands for
+/// any text.
+#[derive(Debug)]
+struct GroupPattern(regex::Regex);
+
+impl GroupPattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return None;
+        }
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        regex::Regex::new(&format!("(?i)^{pattern}$"))
+            .ok()
+            .map(Self)
+    }
+
+    fn list(value: &serde_json::Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter_map(Self::parse)
+            .collect()
+    }
+
+    fn matches(&self, group: &str) -> bool {
+        self.0
+            .is_match(group.trim())
+    }
+}
+
 pub(crate) struct IptvAddon {
     pub(crate) addon_id: Uuid,
     /// M3U URL for M3U addons; Xtream server base URL for Xtream addons.
     pub(crate) m3u_url: String,
+    #[allow(dead_code)] // configured EPG source, not read yet
     pub(crate) epg_url: Option<String>,
     pub(crate) xtream_username: Option<String>,
     pub(crate) xtream_password: Option<String>,
     pub(crate) is_xtream: bool,
     pub(crate) sync_vod: bool,
     pub(crate) sync_series: bool,
+    /// Which live channels are saved enabled the first time they are imported.
+    pub(crate) new_channels: NewChannels,
 }
 
 impl IptvAddon {
@@ -248,10 +397,14 @@ impl IptvAddon {
     }
 }
 
+/// `enabled` only applies to a channel seen for the first time: on later
+/// imports `db::Media::upsert` keeps the stored value, so an admin's choice
+/// sticks.
 fn channel_to_media(
     ch: &iptv::M3uChannel,
     addon_id: Uuid,
     source_id: &str,
+    enabled: bool,
 ) -> db::Media {
     let id = Uuid::new_v5(
         &addon_id,
@@ -286,7 +439,7 @@ fn channel_to_media(
                 .clone(),
             ..Default::default()
         },
-        enabled: false,
+        enabled,
         program_kind: ch
             .program_kind
             .clone(),
@@ -348,9 +501,18 @@ impl CatalogAddon for IptvAddon {
             return Ok(None);
         }
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .user_agent(IPTV_USER_AGENT)
+            .build()?;
         let source_id = self.source_id();
         let addon_id = self.addon_id;
+        let enabled = |ch: &iptv::M3uChannel| {
+            self.new_channels
+                .enables(
+                    ch.group
+                        .as_deref(),
+                )
+        };
 
         let mut items: Vec<db::Media> = if self.is_xtream {
             let user = self
@@ -362,25 +524,28 @@ impl CatalogAddon for IptvAddon {
                 .as_deref()
                 .unwrap_or("");
 
-            let category_kinds =
-                iptv::fetch_xtream_categories(&client, &self.m3u_url, user, pass).await;
-            debug!(
-                categories = category_kinds.len(),
-                "fetched Xtream categories"
-            );
+            let categories = iptv::fetch_xtream_categories(
+                &client,
+                &self.m3u_url,
+                user,
+                pass,
+                "get_live_categories",
+            )
+            .await;
+            debug!(categories = categories.len(), "fetched Xtream categories");
 
             match iptv::fetch_xtream_channels(
                 &client,
                 &self.m3u_url,
                 user,
                 pass,
-                &category_kinds,
+                &categories,
             )
             .await
             {
                 Ok(channels) => channels
                     .iter()
-                    .map(|ch| channel_to_media(ch, addon_id, &source_id))
+                    .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                     .collect(),
                 Err(e) => {
                     warn!(error = %e, "failed to fetch Xtream channels");
@@ -388,7 +553,7 @@ impl CatalogAddon for IptvAddon {
                 }
             }
         } else {
-            debug!(url = %self.m3u_url, "fetching M3U playlist");
+            debug!(url = %crate::playback::probe::redact_url(&self.m3u_url), "fetching M3U playlist");
             let resp = client
                 .get(&self.m3u_url)
                 .send()
@@ -396,7 +561,7 @@ impl CatalogAddon for IptvAddon {
             let channels = iptv::parse_m3u_stream(resp).await?;
             channels
                 .iter()
-                .map(|ch| channel_to_media(ch, addon_id, &source_id))
+                .map(|ch| channel_to_media(ch, addon_id, &source_id, enabled(ch)))
                 .collect()
         };
 
@@ -413,6 +578,14 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_vod {
                 debug!("fetching Xtream VOD streams");
+                let categories = iptv::fetch_xtream_categories(
+                    &client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_vod_categories",
+                )
+                .await;
                 match iptv::fetch_vod_streams(
                     &client,
                     &self.m3u_url,
@@ -420,6 +593,7 @@ impl CatalogAddon for IptvAddon {
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
@@ -430,6 +604,14 @@ impl CatalogAddon for IptvAddon {
 
             if self.sync_series {
                 debug!("fetching Xtream series");
+                let categories = iptv::fetch_xtream_categories(
+                    &client,
+                    &self.m3u_url,
+                    user,
+                    pass,
+                    "get_series_categories",
+                )
+                .await;
                 match iptv::fetch_series_list(
                     &client,
                     &self.m3u_url,
@@ -437,6 +619,7 @@ impl CatalogAddon for IptvAddon {
                     pass,
                     addon_id,
                     &source_id,
+                    &categories,
                 )
                 .await
                 {
@@ -475,3 +658,436 @@ impl StreamAddon for IptvAddon {
 const _: fn() = || {
     let _ = std::mem::size_of::<ProgressReporter>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use serde_json::json;
+
+    #[test]
+    fn both_presets_offer_the_option_off_by_default() {
+        for meta in [IptvM3uPreset.metadata(), IptvXstreamPreset.metadata()] {
+            let option = meta
+                .options
+                .iter()
+                .find(|o| o.id == "enable_new_channels")
+                .unwrap_or_else(|| {
+                    panic!("{} has no enable_new_channels option", meta.id)
+                });
+            assert!(matches!(option.kind, AddonOptionType::Boolean));
+            assert_eq!(option.default, Some(serde_json::Value::Bool(false)));
+            assert!(!option.required);
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_vod_movies_play_from_the_movie_path() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        for (action, body) in [
+            ("get_live_categories", json!([])),
+            ("get_live_streams", json!([])),
+            (
+                "get_vod_streams",
+                json!([{ "name": "Heat", "stream_id": 7, "container_extension": "mkv" }]),
+            ),
+        ] {
+            provider.mock(|when, then| {
+                when.path("/player_api.php")
+                    .query_param("action", action);
+                then.status(200)
+                    .json_body(body);
+            });
+        }
+        let cfg = json!({
+            "server_url": provider.base_url(),
+            "username": "user",
+            "password": "pass",
+            "sync_vod": true,
+        });
+        let urls: Vec<String> = IptvXstreamPreset
+            .from_cfg(Uuid::new_v4(), &cfg, &crate::Config::default())
+            .unwrap()
+            .catalog
+            .unwrap()
+            .catalog_stream(ctx, "all")
+            .await
+            .unwrap()
+            .unwrap()
+            .filter_map(|m| async move {
+                match m
+                    .stream_info?
+                    .descriptor
+                {
+                    crate::stream::StreamDescriptor::Http { url, .. } => Some(url),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(
+            urls,
+            [format!("{}/movie/user/pass/7.mkv", provider.base_url())]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetched_channels_follow_the_option() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(200)
+                .body(
+                    "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch1\",Channel 1\nhttp://stream/1\n",
+                );
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_categories");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(200)
+                .json_body(json!([{ "name": "Channel 1", "stream_id": 1 }]));
+        });
+        let config = crate::Config::default();
+        let with_option = |mut cfg: serde_json::Value, option: Option<bool>| {
+            if let Some(on) = option {
+                cfg["enable_new_channels"] = json!(on);
+            }
+            cfg
+        };
+        let m3u = |option: Option<bool>| {
+            let cfg = json!({ "url": format!("{}/list.m3u", provider.base_url()) });
+            IptvM3uPreset
+                .from_cfg(Uuid::new_v4(), &with_option(cfg, option), &config)
+                .unwrap()
+        };
+        let xtream = |option: Option<bool>| {
+            let cfg = json!({
+                "server_url": provider.base_url(),
+                "username": "user",
+                "password": "pass",
+            });
+            IptvXstreamPreset
+                .from_cfg(Uuid::new_v4(), &with_option(cfg, option), &config)
+                .unwrap()
+        };
+        let enabled = |caps: AddonCapabilities| async move {
+            caps.catalog
+                .unwrap()
+                .catalog_stream(ctx, "all")
+                .await
+                .unwrap()
+                .unwrap()
+                .map(|m| m.enabled)
+                .collect::<Vec<_>>()
+                .await
+        };
+
+        // Add-ons saved before the option existed have no key: still disabled.
+        assert_eq!(enabled(m3u(None)).await, vec![false]);
+        assert_eq!(enabled(xtream(None)).await, vec![false]);
+        assert_eq!(enabled(m3u(Some(false))).await, vec![false]);
+        assert_eq!(enabled(xtream(Some(false))).await, vec![false]);
+        assert_eq!(enabled(m3u(Some(true))).await, vec![true]);
+        assert_eq!(enabled(xtream(Some(true))).await, vec![true]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_a_channel_the_admin_disabled() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let source_id = addon_id
+            .simple()
+            .to_string();
+        let collection_id = Uuid::new_v5(&addon_id, b"all");
+        let catalog = crate::addons::ResolvedCatalog {
+            provider_catalog_id: "all".into(),
+            catalog_id: format!("addon:{addon_id}:all"),
+            collection_id,
+            name: "All Channels".into(),
+            media_kind: Some(db::MediaKind::TvChannel),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+            collection: false,
+        };
+        db::Media {
+            id: collection_id,
+            kind: db::MediaKind::Collection,
+            title: "All Channels".into(),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let progress = ProgressReporter::new(Default::default());
+        let url = |n: u32| format!("http://stream/{n}");
+        let id = |n: u32| Uuid::new_v5(&addon_id, url(n).as_bytes());
+        let import = |numbers: &[u32], enable_new_channels: bool| {
+            let items: Vec<db::Media> = numbers
+                .iter()
+                .map(|&n| {
+                    let ch = iptv::M3uChannel {
+                        name: format!("Channel {n}"),
+                        url: url(n),
+                        ..Default::default()
+                    };
+                    channel_to_media(&ch, addon_id, &source_id, enable_new_channels)
+                })
+                .collect();
+            let (catalog, progress) = (&catalog, &progress);
+            async move {
+                crate::tasks::catalog_import_shared::import_catalog_items(
+                    ctx,
+                    catalog,
+                    &catalog.catalog_id,
+                    100,
+                    crate::addons::CatalogStream::complete(futures::stream::iter(
+                        items,
+                    )),
+                    progress,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let enabled = |n: u32| async move {
+            sqlx::query_scalar::<_, bool>("SELECT enabled FROM media WHERE id = ?")
+                .bind(id(n))
+                .fetch_one(&ctx.db)
+                .await
+                .unwrap()
+        };
+
+        import(&[1, 2], true).await;
+        assert!(enabled(1).await);
+        assert!(enabled(2).await);
+
+        // Turn channel 1 off, as PATCH /remux/iptv/channels/{id} does with `enabled`.
+        sqlx::query("UPDATE media SET enabled = 0 WHERE id = ?")
+            .bind(id(1))
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        import(&[1, 2], true).await;
+        assert!(
+            !enabled(1).await,
+            "a refresh turned a disabled channel back on"
+        );
+        assert!(enabled(2).await);
+
+        // With the option off, a new channel arrives disabled as before, and the
+        // stored channels keep their state.
+        import(&[1, 2, 3], false).await;
+        assert!(!enabled(3).await);
+        assert!(!enabled(1).await);
+        assert!(enabled(2).await);
+    }
+
+    #[test]
+    fn both_presets_offer_the_group_lists_empty_by_default() {
+        for meta in [IptvM3uPreset.metadata(), IptvXstreamPreset.metadata()] {
+            let ids: Vec<&str> = meta
+                .options
+                .iter()
+                .map(|o| {
+                    o.id.as_str()
+                })
+                .collect();
+            let switch = ids
+                .iter()
+                .position(|id| *id == "enable_new_channels")
+                .unwrap();
+            assert_eq!(
+                ids[switch + 1..switch + 3],
+                [
+                    "enable_new_channels_groups",
+                    "enable_new_channels_skip_groups"
+                ],
+                "{} should list the group options right after the switch",
+                meta.id
+            );
+            for option in &meta.options[switch + 1..switch + 3] {
+                assert!(matches!(option.kind, AddonOptionType::StringList));
+                assert_eq!(option.default, None);
+                assert!(!option.required);
+            }
+        }
+    }
+
+    #[test]
+    fn group_patterns_match_whole_names_with_wildcards() {
+        let matches = |pattern: &str, group: &str| {
+            GroupPattern::parse(pattern)
+                .unwrap()
+                .matches(group)
+        };
+        assert!(matches("News", "news"));
+        assert!(matches(" News ", "NEWS"));
+        assert!(!matches("News", "News HD"));
+        assert!(!matches("News", "World News"));
+        assert!(matches("Sports*", "Sports"));
+        assert!(matches("Sports*", "sports | HD"));
+        assert!(!matches("Sports*", "US Sports"));
+        assert!(matches("*Sports", "US Sports"));
+        assert!(matches("*sport*", "UK: Sports HD"));
+        assert!(matches("UK*HD", "UK: Sports HD"));
+        assert!(!matches("UK*HD", "UK: Sports"));
+        assert!(!matches("a*a", "a"));
+        assert!(matches("*", "anything"));
+        assert!(matches("UK (HD)", "uk (hd)"));
+        assert!(!matches("U.K", "UxK"));
+        assert!(GroupPattern::parse("  ").is_none());
+    }
+
+    #[test]
+    fn group_lists_narrow_the_switch() {
+        let new_channels = |cfg: serde_json::Value| NewChannels::from_cfg(&cfg);
+        let groups = [Some("Sports HD"), Some("News"), Some("Adult XXX"), None];
+        let enabled = |n: NewChannels| {
+            groups
+                .iter()
+                .map(|g| n.enables(*g))
+                .collect::<Vec<_>>()
+        };
+
+        // No lists, or empty ones: just the switch, as before.
+        assert_eq!(
+            enabled(new_channels(json!({}))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({ "enable_new_channels": true }))),
+            [true, true, true, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": [""],
+                "enable_new_channels_skip_groups": [],
+            }))),
+            [true, true, true, true]
+        );
+        // The lists never enable anything with the switch off.
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": false,
+                "enable_new_channels_groups": ["Sports*"],
+            }))),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["Sports*", "news"],
+            }))),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_skip_groups": ["Adult*"],
+            }))),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            enabled(new_channels(json!({
+                "enable_new_channels": true,
+                "enable_new_channels_groups": ["*"],
+                "enable_new_channels_skip_groups": ["News"],
+            }))),
+            [true, false, true, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetched_channels_follow_the_group_lists() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/list.m3u");
+            then.status(200)
+                .body(concat!(
+                    "#EXTM3U\n",
+                    "#EXTINF:-1 group-title=\"Sports HD\",Sports 1\nhttp://stream/1\n",
+                    "#EXTINF:-1 group-title=\"News\",News 1\nhttp://stream/2\n",
+                    "#EXTINF:-1 group-title=\"Adult\",Adult 1\nhttp://stream/3\n",
+                ));
+        });
+        let config = crate::Config::default();
+        let enabled = |extra: serde_json::Value| {
+            let mut cfg = json!({
+                "url": format!("{}/list.m3u", provider.base_url()),
+                "enable_new_channels": true,
+            });
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(
+                    extra
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            let caps = IptvM3uPreset
+                .from_cfg(Uuid::new_v4(), &cfg, &config)
+                .unwrap();
+            async move {
+                caps.catalog
+                    .unwrap()
+                    .catalog_stream(ctx, "all")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map(|m| (m.title, m.enabled))
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        };
+        let row = |title: &str, on: bool| (title.to_string(), on);
+
+        assert_eq!(
+            enabled(json!({})).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", true)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_groups": ["sports*", "News"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
+        assert_eq!(
+            enabled(json!({ "enable_new_channels_skip_groups": ["Adult*"] })).await,
+            [
+                row("Sports 1", true),
+                row("News 1", true),
+                row("Adult 1", false)
+            ]
+        );
+    }
+}

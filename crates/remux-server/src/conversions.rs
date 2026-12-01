@@ -1,7 +1,7 @@
 use crate::{
     addons::SubtitleInfo,
     api, common,
-    common::{ToRunTimeTicks, get_uuid},
+    common::ToRunTimeTicks,
     db,
     playback::probe::{
         StreamMeta, display_title_audio, display_title_subtitle, display_title_video,
@@ -284,10 +284,13 @@ impl From<db::Media> for api::MediaSourceInfo {
         // Derive display_title for any stream that doesn't have one yet.
         // This covers streams loaded from RemuxDB probe data where only raw
         // track facts are stored; FFprobe-sourced streams may already have it.
+        // A video title is always rebuilt, as it comes from the stream's facts
+        // alone and probe data stored earlier carries an older wording.
         for stream in &mut media_streams {
             if stream
                 .display_title
                 .is_some()
+                && stream.type_ != api::MediaStreamType::Video
             {
                 continue;
             }
@@ -307,10 +310,10 @@ impl From<db::Media> for api::MediaSourceInfo {
                     .as_deref(),
                 width: stream.width,
                 height: stream.height,
-                video_range: None,
-                is_default: stream
-                    .is_default
-                    .unwrap_or(false),
+                video_range_type: stream
+                    .video_range_type
+                    .as_ref(),
+                is_default: stream.is_default,
                 is_forced: stream.is_forced,
                 is_external: stream.is_external,
                 is_hearing_impaired: stream.is_hearing_impaired,
@@ -319,9 +322,9 @@ impl From<db::Media> for api::MediaSourceInfo {
                     .as_deref(),
             };
             stream.display_title = match stream.type_ {
-                Some(api::MediaStreamType::Video) => display_title_video(&meta),
-                Some(api::MediaStreamType::Audio) => display_title_audio(&meta),
-                Some(api::MediaStreamType::Subtitle) => display_title_subtitle(&meta),
+                api::MediaStreamType::Video => display_title_video(&meta),
+                api::MediaStreamType::Audio => display_title_audio(&meta),
+                api::MediaStreamType::Subtitle => display_title_subtitle(&meta),
                 _ => None,
             };
         }
@@ -335,7 +338,7 @@ impl From<db::Media> for api::MediaSourceInfo {
                 index: 0,
                 codec: Some(container.clone()),
                 channels: Some(2),
-                is_default: Some(true),
+                is_default: true,
                 display_title: Some("Audio".to_string()),
                 ..Default::default()
             }];
@@ -408,9 +411,15 @@ impl TryFrom<stremio::Episode> for db::Media {
             runtime: meta
                 .runtime
                 .map(|d| d.num_seconds()),
+            // Cinemeta sends an empty overview for most episodes of daily
+            // shows, so an empty one falls through to the description.
             description: meta
                 .overview
-                .or(meta.description),
+                .and_then(|o| db::NonEmptyString::try_new(o).ok())
+                .or_else(|| {
+                    meta.description
+                        .and_then(|d| db::NonEmptyString::try_new(d).ok())
+                }),
             rating_audience: meta.rating,
             ..Default::default()
         };
@@ -418,6 +427,33 @@ impl TryFrom<stremio::Episode> for db::Media {
             media.set_image(db::ImageKind::Primary, url);
         }
         Ok(media)
+    }
+}
+
+/// Converts a subtitle attached directly to a Stremio `Stream` response
+/// (`StreamInfo.subtitles`, one release's own bundled subs — not the
+/// dedicated subtitle-provider-addon fetch, which already produces
+/// `SubtitleInfo` directly) into the same `SubtitleInfo` shape
+/// `append_external_subtitles` already knows how to surface.
+pub fn stremio_subtitle_to_subtitle_info(sub: &stremio::Subtitle) -> SubtitleInfo {
+    SubtitleInfo {
+        id: sub
+            .id
+            .clone(),
+        url: Some(StreamDescriptor::http(
+            sub.url
+                .clone(),
+        )),
+        lang: sub
+            .lang
+            .clone(),
+        is_forced: false,
+        is_hi: false,
+        filename: sub
+            .subtitle_file_name
+            .clone(),
+        from_trusted: sub.from_trusted,
+        ai_translated: sub.ai_translated,
     }
 }
 
@@ -442,7 +478,7 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
     };
     api::MediaStream {
         index: 0,
-        type_: Some(api::MediaStreamType::Subtitle),
+        type_: api::MediaStreamType::Subtitle,
         codec: Some(codec.to_string()),
         language: sub
             .lang
@@ -454,7 +490,7 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
                 .unwrap_or_else(|| "und".into());
             format!("{} - {} - External", lang, codec.to_uppercase())
         }),
-        is_default: Some(false),
+        is_default: false,
         is_forced: sub.is_forced,
         is_hearing_impaired: sub.is_hi,
         is_external: true,
@@ -745,6 +781,29 @@ mod parity_tests {
 mod subtitle_conversion_tests {
     use super::*;
 
+    /// Cinemeta sends an empty overview for most episodes of daily shows: that
+    /// is no overview, and the description is used instead.
+    #[test]
+    fn an_empty_stremio_overview_is_no_overview() {
+        let episode = |v: serde_json::Value| {
+            db::Media::try_from(serde_json::from_value::<stremio::Episode>(v).unwrap())
+                .unwrap()
+                .description
+                .map(String::from)
+        };
+        let base = serde_json::json!({ "id": "tt1:1:1", "name": "Ep", "season": 1, "episode": 1 });
+        let mut v = base.clone();
+        v["overview"] = "".into();
+        assert_eq!(episode(v), None);
+        let mut v = base.clone();
+        v["overview"] = "".into();
+        v["description"] = "From description.".into();
+        assert_eq!(episode(v).as_deref(), Some("From description."));
+        let mut v = base;
+        v["overview"] = "Text.".into();
+        assert_eq!(episode(v).as_deref(), Some("Text."));
+    }
+
     #[test]
     fn srt_converts_index_and_comma_timecodes() {
         let srt = "1\n00:00:01,000 --> 00:00:04,000\nHello world\n\n\
@@ -753,6 +812,77 @@ mod subtitle_conversion_tests {
             srt_to_vtt(srt),
             "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello world\n\n\
              00:00:05.500 --> 00:00:08.000\nSecond line\n\n",
+        );
+    }
+
+    /// Jellyfin Web lists HEVC with `VideoProfile` "main" only when the browser
+    /// can't decode Main 10. Ranked on filename guesses, the 10-bit x265
+    /// version must not outrank the x264 one that plays directly.
+    #[test]
+    fn a_guessed_10_bit_version_ranks_below_one_the_browser_plays() {
+        use crate::device_profile::SourceRankingContext;
+        use remux_sdks::remux::{
+            CodecProfile, CodecProfileType, DeviceProfile, DirectPlayProfile,
+            DlnaProfileType, EmbeddedSubtitleHandling, ProfileCondition,
+            ProfileConditionProperty, ProfileConditionType, SortMediaSourcesMode,
+            VideoCodec, VideoContainer,
+        };
+        let profile = DeviceProfile {
+            direct_play_profiles: vec![DirectPlayProfile {
+                container: Some(vec![VideoContainer::Mkv]),
+                video_codec: Some(vec![VideoCodec::H264, VideoCodec::Hevc]),
+                type_: Some(DlnaProfileType::Video),
+                ..Default::default()
+            }],
+            codec_profiles: vec![CodecProfile {
+                type_: Some(CodecProfileType::Video),
+                codec: Some(vec!["hevc".to_string()]),
+                conditions: vec![ProfileCondition {
+                    condition: Some(ProfileConditionType::EqualsAny),
+                    property: Some(ProfileConditionProperty::VideoProfile),
+                    value: Some("main".to_string()),
+                    is_required: Some(false),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ranking = SourceRankingContext {
+            mode: SortMediaSourcesMode::Best,
+            device_profile: Some(&profile),
+            is_4k_capable: false,
+            subtitle_mode: EmbeddedSubtitleHandling::Burn,
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let guessed = |filename: &str| {
+            let guess = guess_media_source_from_filename(filename);
+            api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                media_streams: guess.media_streams,
+                ..Default::default()
+            }
+        };
+        let x265 =
+            guessed("Your.Name.2016.GERMAN.ML.1080p.BD.Opus.5.1.10bit.x265-PHTM.mkv");
+        let x264 = guessed("Your.Name.German.DL.1080p.BluRay.x264-EmpireHD.mkv");
+
+        assert_eq!(
+            x265.media_streams[0]
+                .profile
+                .as_deref(),
+            Some("Main 10")
+        );
+        assert!(ranking.sort_key(&x264, false) > ranking.sort_key(&x265, false));
+        assert_eq!(
+            guessed("Show.S01E01.1080p.BluRay.10bit.x264-GRP.mkv").media_streams[0]
+                .profile
+                .as_deref(),
+            Some("High 10")
+        );
+        assert_eq!(
+            x264.media_streams[0].profile, None,
+            "an 8-bit or unknown depth says nothing about the profile"
         );
     }
 

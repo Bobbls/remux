@@ -21,30 +21,22 @@ use axum::{
 };
 use axum_anyhow::{ApiError, ApiResult, on_error, set_expose_errors};
 pub mod result_ext;
-use chrono::{Duration, Utc, prelude::*};
+use chrono::Utc;
 use config;
-use futures::future::BoxFuture;
-use futures_util::StreamExt;
-use http::Uri;
-use itertools::Itertools;
 use remux_utils::Store;
-use reqwest::header::LOCATION;
 pub use result_ext::{IntoApiError, OptionExt, ResultExt};
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::json;
-use std::{self, collections::HashMap, env, fs, path::Path, sync::Arc};
-use timed;
+use serde::{Deserialize, Serialize};
+use std::{self, env, sync::Arc};
 use tower::{Layer, util::MapRequestLayer};
 use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
 };
-use tracing::{self, debug, error, info, instrument, warn};
+use tracing::{self, debug, error, info, warn};
 use tracing_subscriber::{
-    EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt,
+    EnvFilter, Layer as TracingLayer, fmt, layer::SubscriberExt,
+    util::SubscriberInitExt,
 };
-use url::Url;
-use uuid::Uuid;
 
 mod conversions;
 pub mod device_profile;
@@ -62,15 +54,19 @@ pub use common::stable_media_uuid;
 pub mod db;
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
+pub mod ids;
 pub mod intro;
 mod iptv;
 mod jellyfin_client;
 pub mod localization;
+pub mod logging;
 pub mod playback;
 pub mod playback_session;
 pub mod services;
 pub mod stream;
+mod subtitle_selection;
 pub mod tasks;
+pub mod tools;
 mod torrent;
 mod web_client;
 mod web_patches;
@@ -84,6 +80,10 @@ pub struct FilesystemPaths {
     pub web_path: String,
     #[serde(default = "default_dashboard_path")]
     pub dashboard_path: String,
+    /// The Remux web client, served at `/remux/`. Optional: without it the
+    /// server runs Jellyfin Web only.
+    #[serde(default = "default_remux_web_path")]
+    pub remux_web_path: String,
 }
 
 impl Default for FilesystemPaths {
@@ -91,20 +91,8 @@ impl Default for FilesystemPaths {
         Self {
             web_path: default_web_path(),
             dashboard_path: default_dashboard_path(),
+            remux_web_path: default_remux_web_path(),
         }
-    }
-}
-
-impl FilesystemPaths {
-    pub fn load_from_env() -> Self {
-        let mut paths = Self::default();
-        if let Ok(v) = std::env::var("WEB_PATH") {
-            paths.web_path = v;
-        }
-        if let Ok(v) = std::env::var("DASHBOARD_PATH") {
-            paths.dashboard_path = v;
-        }
-        paths
     }
 }
 
@@ -125,7 +113,7 @@ pub fn admin_from_filesystem(dashboard_path: &str) -> AdminService {
     )
 }
 
-pub use web_client::WebClientService;
+pub use web_client::{RemuxWeb, WebClientService};
 
 /// Route auto-registration via `#[get("/path")]`, `#[post("/path")]`, etc.
 pub struct RouteRegistration(pub fn(axum::Router<AppState>) -> axum::Router<AppState>);
@@ -139,63 +127,67 @@ pub fn collect_routes() -> axum::Router<AppState> {
     router
 }
 
-pub async fn init_app_with_config(config: Config) -> Result<Router> {
-    let paths = FilesystemPaths::default();
-    let admin = admin_from_filesystem(
-        &paths
-            .dashboard_path
-            .clone(),
-    );
+/// [`init_app`] with the web assets read from the filesystem paths in
+/// `config.paths`.
+async fn init_app_from_filesystem(config: Config) -> Result<(Router, AppContext)> {
+    let paths = config
+        .paths
+        .clone();
+    let admin = admin_from_filesystem(&paths.dashboard_path);
     let web_path = paths
         .web_path
         .clone();
-    let (router, _ctx) = init_app(config, Some(paths), admin, move |pool| {
-        WebClientService::from_filesystem(&web_path, pool)
-    })
-    .await?;
-    Ok(router)
-}
-
-pub async fn init_app_with_ctx(config: Config) -> Result<(Router, AppContext)> {
-    let paths = FilesystemPaths::default();
-    let admin = admin_from_filesystem(
-        &paths
-            .dashboard_path
-            .clone(),
-    );
-    let web_path = paths
-        .web_path
-        .clone();
-    init_app(config, Some(paths), admin, move |pool| {
+    let remux_web = RemuxWeb::from_filesystem(&paths.remux_web_path);
+    init_app(config, Some(paths), admin, Some(remux_web), move |pool| {
         WebClientService::from_filesystem(&web_path, pool)
     })
     .await
 }
 
-/// Start the HTTP server with web assets served from the filesystem.
-/// Binds to `0.0.0.0:{port}` (default 3000, or `PORT` env var).
-pub async fn serve(config: Config, paths: FilesystemPaths) -> Result<()> {
-    let admin = admin_from_filesystem(
-        &paths
-            .dashboard_path
-            .clone(),
-    );
-    let web_path = paths
-        .web_path
-        .clone();
-    let port = config.port;
-    let (router, _) = init_app(config, Some(paths), admin, move |pool| {
-        WebClientService::from_filesystem(&web_path, pool)
-    })
-    .await?;
-    bind_and_serve(router, port).await
+pub async fn init_app_with_config(config: Config) -> Result<Router> {
+    Ok(init_app_from_filesystem(config)
+        .await?
+        .0)
 }
 
-pub async fn bind_and_serve(router: Router, port: u16) -> Result<()> {
-    let addr = format!("0.0.0.0:{port}");
+pub async fn init_app_with_ctx(config: Config) -> Result<(Router, AppContext)> {
+    init_app_from_filesystem(config).await
+}
+
+/// Start the HTTP server with web assets served from the filesystem.
+/// Binds to `0.0.0.0:{port}` (default 3000, or `PORT` env var).
+pub async fn serve(config: Config) -> Result<()> {
+    let addr = std::net::SocketAddr::new(config.host, config.port);
+    let (router, ctx) = init_app_from_filesystem(config).await?;
+    tokio::select! {
+        result = bind_and_serve(router, addr) => result,
+        Ok(()) = shutdown_signal() => {
+            // HLS ffmpeg writes to files and never notices remux exiting.
+            info!("shutting down");
+            ctx.shutdown()
+                .await;
+            Ok(())
+        }
+    }
+}
+
+/// Resolves on Ctrl-C, SIGTERM on Unix, or console close on Windows.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut terminate = tokio::signal::windows::ctrl_close()?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+pub async fn bind_and_serve(router: Router, addr: std::net::SocketAddr) -> Result<()> {
     let app = MapRequestLayer::new(rewrite_request_uri).layer(router);
     info!("starting webserver at {addr}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app.into_make_service()).await?;
     Ok(())
 }
@@ -204,6 +196,7 @@ pub async fn init_app(
     config: Config,
     web_paths: Option<FilesystemPaths>,
     admin: AdminService,
+    remux_web: Option<RemuxWeb>,
     make_web_client: impl FnOnce(sqlx::SqlitePool) -> WebClientService,
 ) -> Result<(Router, AppContext)> {
     info!("starting remux {}", env!("CARGO_PKG_VERSION"));
@@ -301,6 +294,11 @@ pub async fn init_app(
     }
 
     let web_client = make_web_client(conn.clone());
+    // The Remux client has its own UI, so no branding scripts are injected.
+    let remux_web_installed = remux_web
+        .as_ref()
+        .is_some_and(|r| r.installed);
+    let remux_web = remux_web.map(|r| r.service);
 
     let addons = addons::AddonService::from_db(&conn, &config).await?;
     let ctx = AppContext {
@@ -318,6 +316,7 @@ pub async fn init_app(
                 .to_string(),
         )),
         web_paths,
+        remux_web_installed,
         addons,
         started_at: Utc::now(),
     };
@@ -345,9 +344,14 @@ pub async fn init_app(
     task_service
         .start()
         .await?;
-    task_service
-        .run_startup_tasks()
-        .await?;
+    if !ctx
+        .config
+        .disable_startup_tasks
+    {
+        task_service
+            .run_startup_tasks()
+            .await?;
+    }
 
     let state = AppState {
         ctx: ctx.clone(),
@@ -365,7 +369,7 @@ pub async fn init_app(
         .route("/socket", get(ws::ws_handler))
         .merge(collect_routes());
 
-    let router = base
+    let mut router = base
         .nest_service("/admin", admin)
         .with_state(state.clone())
         .fallback_service(web_client);
@@ -377,6 +381,7 @@ pub async fn init_app(
         // trace/cors layers. No-op unless `config.metrics_enabled`.
         .layer(middleware::from_fn_with_state(state, metrics::track))
         .layer(on_error(log_api_error))
+        .layer(axum::middleware::from_fn(scope_request))
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|_request: &axum::http::Request<axum::body::Body>| {
@@ -386,7 +391,12 @@ pub async fn init_app(
                     //     Some(q) => format!("{path}?{q}"),
                     //     None => path.to_string(),
                     // };
-                    tracing::info_span!("request", user = tracing::field::Empty)
+                    tracing::info_span!(
+                        "request",
+                        user = tracing::field::Empty,
+                        method = tracing::field::Empty,
+                        uri = tracing::field::Empty
+                    )
                 })
                 .on_request(|request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
                     debug!(target: "remux_server::request", method = %request.method(), "→");
@@ -417,14 +427,18 @@ pub struct AppContext {
     pub default_web_client: Arc<tokio::sync::RwLock<String>>,
     /// Present in filesystem builds; `None` in desktop (assets are embedded).
     pub web_paths: Option<FilesystemPaths>,
+    /// Whether Remux Web is served at `/remux` with an `index.html` to open.
+    pub remux_web_installed: bool,
     pub addons: addons::AddonService,
     /// When this server process started.
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl AppContext {
-    /// Gracefully shut down background services (torrent DHT, etc.).
-    /// Call this when the server is stopping to release sockets immediately.
+    /// Stop every playback session (exiting runs no destructors, so ffmpeg
+    /// would outlive remux) and refuse new transcodes, then shut down
+    /// background services (torrent DHT, etc.) to release sockets immediately.
+    /// Call this when the server is stopping.
     pub async fn shutdown(&self) {
         self.torrent
             .shutdown()
@@ -452,12 +466,24 @@ fn default_web_path() -> String {
         .unwrap_or_else(|| "/data/jellyfin-web".to_string())
 }
 
+fn default_remux_web_path() -> String {
+    default_data_dir()
+        .join("remux-web")
+        .to_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "/data/remux-web".to_string())
+}
+
 fn default_dashboard_path() -> String {
     default_data_dir()
         .join("dashboard")
         .to_str()
         .map(str::to_owned)
         .unwrap_or_else(|| "/data/dashboard".to_string())
+}
+
+fn default_host() -> std::net::IpAddr {
+    std::net::Ipv4Addr::UNSPECIFIED.into()
 }
 
 fn default_port() -> u16 {
@@ -472,6 +498,18 @@ fn default_hls_first_segment_secs() -> Option<u32> {
 
 fn default_torrent_http_port() -> u16 {
     9876
+}
+
+/// Serializes a set secret as `"<redacted>"`, so the logged config doesn't
+/// carry it.
+fn serialize_redacted<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match value {
+        Some(_) => serializer.serialize_some("<redacted>"),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -501,6 +539,11 @@ pub struct Config {
     pub legacy_jellyfin_auth_expires_at: Option<String>,
     /// `None` means derive from `data_dir` — call `resolve()` after loading.
     pub torrent_data_dir: Option<String>,
+    /// Address the HTTP server listens on. Defaults to every IPv4 interface;
+    /// `127.0.0.1` keeps it behind a reverse proxy on the same host, `::`
+    /// listens on IPv6 as well.
+    #[serde(default = "default_host")]
+    pub host: std::net::IpAddr,
     #[serde(default = "default_port")]
     pub port: u16,
     /// Explicit port for the internal torrent HTTP server.
@@ -514,6 +557,13 @@ pub struct Config {
     /// configured or when running in a restricted network environment.
     #[serde(default)]
     pub disable_dht: bool,
+    /// Skip running `StartupTrigger`-tagged tasks (e.g. the default library
+    /// refresh) during `init_app`. Only meant for test/benchmark harnesses
+    /// that bulk-write their own fixture data immediately after startup —
+    /// letting the real startup tasks run concurrently races the same
+    /// tables and can corrupt fixture writes.
+    #[serde(default)]
+    pub disable_startup_tasks: bool,
     /// TCP port range for librqbit peer connections.  Announced to trackers so
     /// they return us in peer lists.  Defaults to 6881.  Does not need to be
     /// forwarded/open for outbound-only operation, but must be a real port
@@ -611,10 +661,26 @@ pub struct Config {
     pub activity_log_retention_days: u32,
     #[serde(default = "default_jellyfin_version")]
     pub jellyfin_version: String,
+    /// Log file output is best-effort; stdout logging remains enabled when false.
+    #[serde(default = "default_log_file_enabled")]
+    pub log_file_enabled: bool,
+    /// Optional log directory; defaults to `<data_dir>/logs` after `resolve()`.
+    #[serde(default)]
+    pub log_dir: Option<std::path::PathBuf>,
+    /// Maximum number of rolling log files retained. Zero disables the count cap.
+    #[serde(default = "default_log_file_max_files")]
+    pub log_file_max_files: usize,
+    /// Age-based log retention in days; zero disables age-based cleanup.
+    #[serde(default = "default_log_file_retention_days")]
+    pub log_file_retention_days: u32,
+    /// OTLP gRPC endpoint (e.g. `http://jaeger-collector:4317`) to export
+    /// tracing spans to. `None` (the default) disables tracing export
+    /// entirely — normal log output is unaffected either way.
+    pub otlp_endpoint: Option<String>,
 }
 
 fn default_jellyfin_version() -> String {
-    "10.11.8".to_string()
+    "12.4.0".to_string()
 }
 
 fn default_remuxdb_url() -> Option<String> {
@@ -665,8 +731,8 @@ fn default_tmdb_base_url() -> String {
     "https://api.themoviedb.org/3/".to_string()
 }
 
-fn default_trakt_base_url() -> String {
-    "https://api.trakt.tv".to_string()
+fn default_cinemeta_base_url() -> String {
+    sdks::cinemeta::DEFAULT_BASE_URL.to_string()
 }
 
 fn default_bgutil_script_path() -> std::path::PathBuf {
@@ -762,10 +828,12 @@ impl Default for Config {
             legacy_jellyfin_auth_expires_at: None,
             hls_first_segment_secs: default_hls_first_segment_secs(),
             torrent_data_dir: None,
+            host: default_host(),
             port: default_port(),
             torrent_http_port: default_torrent_http_port_opt(),
             slow_query_threshold_ms: default_slow_query_threshold_ms(),
             disable_dht: false,
+            disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),
             bgutil_script_path: default_bgutil_script_path(),
             ytdlp_executable: default_ytdlp_executable(),
@@ -796,6 +864,11 @@ impl Default for Config {
             gateway_attribution_origin: String::new(),
             activity_log_retention_days: default_activity_log_retention_days(),
             jellyfin_version: default_jellyfin_version(),
+            log_file_enabled: default_log_file_enabled(),
+            log_dir: None,
+            log_file_max_files: default_log_file_max_files(),
+            log_file_retention_days: default_log_file_retention_days(),
+            otlp_endpoint: None,
         }
         .resolve()
     }
@@ -840,7 +913,14 @@ pub fn rewrite_request_uri<B>(mut req: http::Request<B>) -> http::Request<B> {
         .collect::<Vec<_>>()
         .join("/");
 
-    let new_path = if path == "/" {
+    // Remux Web has path routes whose segments are case-sensitive (names,
+    // ids), unlike the API keywords normalised below. Leave its paths alone.
+    let is_remux_web = path.eq_ignore_ascii_case("/remux")
+        || path
+            .to_ascii_lowercase()
+            .starts_with("/remux/");
+
+    let new_path = if path == "/" || is_remux_web {
         path
     } else if is_file_like && !api_file_like {
         // Static file — preserve original casing.
@@ -927,24 +1007,77 @@ pub fn setup_logging(
         None => (None, None),
     };
 
+    // FmtSpan::CLOSE makes every span passing through a layer log its own
+    // duration on exit. Scoped to the `remux_server::metadata_refresh`
+    // target only (every refresh-pipeline span sets this explicitly) via a
+    // dedicated layer + per-layer filter, rather than applied to fmt_layer/
+    // file_layer above — those cover the whole app, and every other
+    // `#[instrument]`'d function (playback, subtitles, etc.) would otherwise
+    // start emitting close events too, at whatever level it happens to be
+    // instrumented at (often its default of INFO).
+    let refresh_span_layer = fmt::layer()
+        .with_timer(fmt::time::ChronoLocal::new("%H:%M:%S".to_string()))
+        .with_target(true)
+        .with_line_number(true)
+        .with_file(false)
+        .with_span_events(fmt::format::FmtSpan::CLOSE)
+        .compact()
+        .with_filter(
+            tracing_subscriber::filter::Targets::new()
+                .with_target("remux_server::metadata_refresh", tracing::Level::TRACE),
+        );
+
+    let otel_layer = otlp_endpoint.and_then(build_otel_layer);
+
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt_layer)
         .with(file_layer)
+        .with(refresh_span_layer)
+        .with(otel_layer)
         .try_init()
         .ok(); // try_init + ok() so tests don't panic on repeated calls
 
     guard
 }
 
-async fn handle_404(uri: axum::http::Uri) -> impl IntoResponse {
-    debug!("404 - Not Found: {}", uri);
-    (StatusCode::NOT_FOUND, "Not Found")
+tokio::task_local! {
+    /// Method and URI of the request being handled, so a server error can
+    /// name the request that failed without putting the URI on every log line.
+    static REQUEST: (axum::http::Method, axum::http::Uri);
+}
+
+async fn scope_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let current = (
+        request
+            .method()
+            .clone(),
+        request
+            .uri()
+            .clone(),
+    );
+    REQUEST
+        .scope(current, next.run(request))
+        .await
+}
+
+fn record_request_on_span() {
+    let _ = REQUEST.try_with(|(method, uri)| {
+        let span = tracing::Span::current();
+        span.record("method", tracing::field::display(method));
+        span.record("uri", tracing::field::display(logging::loggable_uri(uri)));
+    });
 }
 
 fn log_api_error(err: &axum_anyhow::ApiError) {
     let status = err.status();
     let is_server_error = status.is_server_error();
+    if is_server_error {
+        record_request_on_span();
+    }
     if let Some(cause) = err.error() {
         if is_server_error {
             error!(
@@ -980,14 +1113,103 @@ fn log_api_error(err: &axum_anyhow::ApiError) {
     }
 }
 
-async fn handle_static_404(req: Request<Body>) -> ApiResult<impl IntoResponse> {
-    debug!(
-        "Static 404 Not Found: {} {}",
-        req.method(),
-        req.uri()
-            .path()
-    );
-    Ok((StatusCode::NOT_FOUND, "404 - File not found"))
+#[cfg(test)]
+mod api_error_log_tests {
+    use super::{log_api_error, scope_request};
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    async fn logged(status: StatusCode) -> String {
+        use tower::ServiceExt;
+        use tracing::Instrument;
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let router = axum::Router::new()
+            .route(
+                "/Items",
+                axum::routing::get(move || async move {
+                    let err = axum_anyhow::ApiError::builder()
+                        .status(status)
+                        .build();
+                    log_api_error(&err);
+                    err
+                }),
+            )
+            .layer(axum::middleware::from_fn(scope_request));
+        let request = axum::http::Request::builder()
+            .uri("/Items?ParentId=1&api_key=secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let span = tracing::info_span!(
+            "request",
+            user = tracing::field::Empty,
+            method = tracing::field::Empty,
+            uri = tracing::field::Empty
+        );
+        let response = router
+            .oneshot(request)
+            .instrument(span)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        String::from_utf8(
+            capture
+                .0
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_errors_log_the_request_method_and_redacted_uri() {
+        let line = logged(StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(line.contains("method=GET"), "{line}");
+        assert!(
+            line.contains("uri=/Items?ParentId=1&api_key=<redacted>"),
+            "{line}"
+        );
+        assert!(!line.contains("secret"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn client_errors_do_not_log_the_request_uri() {
+        let line = logged(StatusCode::NOT_FOUND).await;
+        assert!(line.contains("api error"), "{line}");
+        assert!(!line.contains("uri="), "{line}");
+    }
 }
 
 #[cfg(test)]
@@ -1007,6 +1229,23 @@ mod rewrite_uri_tests {
             .uri()
             .path()
             .to_string()
+    }
+
+    /// `/remux/` lost its trailing slash here, so the web client service
+    /// redirected it back to `/remux/` and the browser looped.
+    #[test]
+    fn keeps_the_remux_web_mount_and_its_paths_untouched() {
+        assert_eq!(rewrite("/remux/"), "/remux/");
+        assert_eq!(rewrite("/remux"), "/remux");
+        assert_eq!(rewrite("/remux/assets/App.js"), "/remux/assets/App.js");
+        assert_eq!(
+            rewrite("/remux/library/Some-Name"),
+            "/remux/library/Some-Name"
+        );
+        assert_eq!(
+            rewrite("/remux/library/Some-Name/"),
+            "/remux/library/Some-Name"
+        );
     }
 
     #[test]
@@ -1039,5 +1278,24 @@ mod rewrite_uri_tests {
         let rewritten = rewrite(path);
         assert!(rewritten.starts_with("/sessions/play/"));
         assert!(rewritten.contains("YWJjMTIz%7Cabc"));
+    }
+}
+
+#[cfg(test)]
+mod config_log_tests {
+    use super::Config;
+
+    #[test]
+    fn the_logged_config_hides_ytdlp_extra_args() {
+        let config = Config {
+            ytdlp_extra_args: Some("--password hunter2".into()),
+            ..Default::default()
+        };
+        let logged = serde_json::to_string(&config).unwrap();
+        assert!(!logged.contains("hunter2"), "{logged}");
+        assert!(
+            logged.contains(r#""ytdlp_extra_args":"<redacted>""#),
+            "{logged}"
+        );
     }
 }

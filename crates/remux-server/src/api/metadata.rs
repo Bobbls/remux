@@ -7,34 +7,44 @@ use axum_extra::extract::Query;
 use remux_macros::get;
 use uuid::Uuid;
 
-use crate::{AppState, IntoApiError, OptionExt, api, db, db::auth};
+use crate::{AppState, OptionExt, api, db, db::auth};
 use axum_anyhow::ApiResult as Result;
 
 #[get("/studios")]
 pub async fn studios(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
-    let records = db::Media::get_by_filter(
+    let result = db::Media::get_by_filter(
         &state
             .ctx
             .db,
         &db::MediaFilter {
             kind: Some(vec![db::MediaKind::Studio]),
             limit: q.limit,
+            offset: q.start_index,
+            title_contains: q
+                .search_term
+                .clone(),
+            total_count: true,
+            user_state: api::items::favorite_user_state(
+                &q,
+                session
+                    .user
+                    .id,
+            ),
             ..Default::default()
         },
     )
-    .await?
-    .records;
-    let total = records.len() as i64;
+    .await?;
     Ok(Json(api::BaseItemDtoQueryResult {
-        items: records
+        items: result
+            .records
             .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
+            .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
             .collect(),
-        total_record_count: total,
+        total_record_count: result.total_count as i64,
         start_index: q
             .start_index
             .unwrap_or(0),
@@ -63,7 +73,11 @@ pub async fn studio_by_name(
     .into_iter()
     .next()
     .context_not_found("Studio not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    Ok(Json(api::db_media_to_item(
+        record,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 #[get("/years")]
@@ -157,13 +171,17 @@ pub async fn person_by_name(
     .into_iter()
     .next()
     .context_not_found("Person not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    Ok(Json(api::db_media_to_item(
+        record,
+        false,
+        &db::Translations::none(),
+    )))
 }
 
 #[get("/genres/{name}")]
 pub async fn genre_by_name(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse> {
     let record = db::Media::get_by_filter(
@@ -174,6 +192,13 @@ pub async fn genre_by_name(
             kind: Some(vec![db::MediaKind::Genre]),
             title_contains: Some(name.clone()),
             limit: Some(1),
+            metadata_language: session
+                .metadata_language(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await,
             ..Default::default()
         },
     )
@@ -182,5 +207,13 @@ pub async fn genre_by_name(
     .into_iter()
     .next()
     .context_not_found("Genre not found")?;
-    Ok(Json(api::db_media_to_item(record, false)))
+    let translations = session
+        .translations(
+            &state
+                .ctx
+                .db,
+            std::slice::from_ref(&record),
+        )
+        .await;
+    Ok(Json(api::db_media_to_item(record, false, &translations)))
 }

@@ -25,18 +25,21 @@ use async_trait::async_trait;
 use futures::{FutureExt, Stream, StreamExt};
 use sqlx::SqlitePool;
 use std::{
+    collections::HashMap,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use crate::keyed_lock::KeyedLock;
-use libc;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, error, info, trace, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppContext, api, common::ProgressReporter, db, sdks, stream::StreamDescriptor,
+    AppContext, api,
+    common::{ItemProgress, ProgressReporter},
+    db, sdks,
+    services::MediaResolveService,
 };
 pub use addon::{Addon, CatalogState, set_user_addon_override, user_addon_override};
 use remux_sdks::remuxdb;
@@ -366,14 +369,86 @@ pub struct ResolvedCatalog {
     pub enabled: bool,
     pub max_items: Option<i64>,
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog.
+    pub collection: bool,
+}
+
+/// Whether a catalog stream ran to a genuine end. A source flips it to
+/// incomplete when it stops early on an unexpected failure (not on a normal
+/// end-of-catalog), so the importer can tell a truncated set from a complete
+/// one before removing members it didn't see.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogCompleteness(Arc<std::sync::atomic::AtomicBool>);
+
+impl CatalogCompleteness {
+    pub fn mark_incomplete(&self) {
+        self.0
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A catalog's items plus whether they are the whole catalog. Streams as the
+/// plain item stream; read `completeness()` after it has been consumed.
+pub struct CatalogStream {
+    stream: Pin<Box<dyn Stream<Item = db::Media> + Send>>,
+    completeness: CatalogCompleteness,
+}
+
+impl CatalogStream {
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = db::Media> + Send>>,
+        completeness: CatalogCompleteness,
+    ) -> Self {
+        Self {
+            stream,
+            completeness,
+        }
+    }
+
+    /// Wraps a stream that cannot fail partway, so it is always complete.
+    pub fn complete(stream: impl Stream<Item = db::Media> + Send + 'static) -> Self {
+        Self::new(Box::pin(stream), CatalogCompleteness::default())
+    }
+
+    pub fn completeness(&self) -> CatalogCompleteness {
+        self.completeness
+            .clone()
+    }
+
+    pub fn into_boxed(self) -> Pin<Box<dyn Stream<Item = db::Media> + Send>> {
+        self.stream
+    }
+}
+
+/// A stream with no way to fail partway counts as complete.
+impl From<Pin<Box<dyn Stream<Item = db::Media> + Send>>> for CatalogStream {
+    fn from(stream: Pin<Box<dyn Stream<Item = db::Media> + Send>>) -> Self {
+        Self::new(stream, CatalogCompleteness::default())
+    }
+}
+
+impl Stream for CatalogStream {
+    type Item = db::Media;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.stream
+            .as_mut()
+            .poll_next(cx)
+    }
 }
 
 #[async_trait]
 pub trait RemoteMediaStream: Send + Sync {
-    async fn stream(
-        &self,
-        ctx: &AppContext,
-    ) -> Result<Pin<Box<dyn Stream<Item = db::Media> + Send>>>;
+    async fn stream(&self, ctx: &AppContext) -> Result<CatalogStream>;
 }
 
 #[derive(Debug)]
@@ -573,82 +648,25 @@ pub(crate) async fn save_pending_tags(ctx: &AppContext, items: &[db::Media]) {
     }
 }
 
-pub(crate) async fn save_pending_popularity(ctx: &AppContext, items: &[db::Media]) {
-    let today = chrono::Utc::now().date_naive();
-    let rows: Vec<_> = items
-        .iter()
-        .filter_map(|item| {
-            item.pending_popularity
-                .as_ref()
-                .map(|(ext_id, value)| (item.id, ext_id.clone(), value.get()))
-        })
-        .collect();
-
-    if rows.is_empty() {
-        return;
-    }
-
-    let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO popularity_raw (source, external_id, media_id, media_raw, value, date) ",
-    );
-    qb.push_values(&rows, |mut b, (media_id, ext_id, value)| {
-        b.push_bind("tmdb")
-            .push_bind(ext_id)
-            .push_bind(media_id)
-            .push_bind(ext_id)
-            .push_bind(value)
-            .push_bind(&today);
-    });
-    qb.push(
-        " ON CONFLICT DO UPDATE SET value = excluded.value, \
-         media_id = COALESCE(excluded.media_id, popularity_raw.media_id), \
-         media_raw = COALESCE(excluded.media_raw, popularity_raw.media_raw)",
-    );
-    if let Err(e) = qb
-        .build()
-        .execute(&ctx.db)
-        .await
-    {
-        warn!(error = %e, "failed to write popularity_raw batch");
-    }
-}
-
-pub(crate) async fn bulk_insert_snapshots(
-    ctx: &AppContext,
-    snapshots: &[MetricSnapshot],
-) -> Result<()> {
-    if snapshots.is_empty() {
-        return Ok(());
-    }
-    for chunk in snapshots.chunks(400) {
-        let mut qb = sqlx::QueryBuilder::new(
-            "INSERT INTO popularity_raw (source, external_id, media_id, media_raw, value, date) ",
-        );
-        qb.push_values(chunk, |mut b, s| {
-            b.push_bind(&s.source)
-                .push_bind(&s.external_id)
-                .push_bind(s.media_id)
-                .push_bind(&s.media_raw)
-                .push_bind(
-                    s.value
-                        .get(),
-                )
-                .push_bind(&s.date);
-        });
-        qb.push(
-            " ON CONFLICT DO UPDATE SET value = excluded.value, \
-             media_id = COALESCE(excluded.media_id, popularity_raw.media_id), \
-             media_raw = COALESCE(excluded.media_raw, popularity_raw.media_raw)",
-        );
-        qb.build()
-            .execute(&ctx.db)
-            .await?;
-    }
-    Ok(())
-}
-
 pub(crate) fn merge_media(target: &mut db::Media, source: &db::Media, replace: bool) {
     use remux_utils::merge_option;
+
+    for src in &source.translations {
+        match target
+            .translations
+            .iter_mut()
+            .find(|t| t.language == src.language)
+        {
+            Some(dst) => {
+                merge_option(&mut dst.title, &src.title, replace);
+                merge_option(&mut dst.description, &src.description, replace);
+                merge_option(&mut dst.primary_image, &src.primary_image, replace);
+            }
+            None => target
+                .translations
+                .push(src.clone()),
+        }
+    }
 
     if !target.is_field_locked(&db::MetadataField::Name)
         && (replace
@@ -692,7 +710,13 @@ pub(crate) fn merge_media(target: &mut db::Media, source: &db::Media, replace: b
         &source.original_language,
         replace,
     );
-    merge_option(&mut target.trailers, &source.trailers, replace);
+    // Joined rather than first-wins: one addon's YouTube trailers and another's
+    // direct videos are different trailers, not competing values.
+    match (&mut target.trailers, &source.trailers) {
+        (_, None) => {}
+        (Some(existing), Some(new)) if !replace => db::merge_trailers(existing, new),
+        (target, Some(new)) => *target = Some(new.clone()),
+    }
     merge_option(
         &mut target.digital_released_at,
         &source.digital_released_at,
@@ -705,26 +729,129 @@ pub(crate) fn merge_media(target: &mut db::Media, source: &db::Media, replace: b
     target
         .external_ids
         .merge(&source.external_ids, replace);
-    merge_option(
-        &mut target.external_ratings,
-        &source.external_ratings,
-        replace,
-    );
-    if source
-        .external_ratings
-        .is_some()
-    {
+    if let Some(source_ratings) = &source.external_ratings {
+        target
+            .external_ratings
+            .get_or_insert_default()
+            .merge(source_ratings, replace);
         merge_option(&mut target.rating_audience, &source.rating_audience, true);
+    }
+    // A patch only carries its own provider's score (TMDB's, or a Stremio
+    // addon's imdbRating), so it must not replace the RemuxDB average the
+    // daily popularity sync set: otherwise every refresh drops the rating to
+    // that one score until the next sync puts it back.
+    if let Some(average) = target
+        .external_ratings
+        .as_ref()
+        .and_then(db::ExternalRatings::remuxdb_average)
+    {
+        target.rating_audience = Some(average);
+    }
+}
+
+/// Clears the fields of `target` that `source`, everything the addons
+/// returned, leaves empty, unless the field is locked. Trailers become an
+/// empty list, so their rows are deleted too.
+fn clear_missing(target: &mut db::Media, source: &db::Media) {
+    use db::{ClearedField as F, MetadataField as Locked};
+
+    fn clear<T>(
+        target: &mut Option<T>,
+        source: &Option<T>,
+        field: F,
+        cleared: &mut Vec<F>,
+    ) {
+        if source.is_none() && target.is_some() {
+            *target = None;
+            cleared.push(field);
+        }
+    }
+
+    let mut cleared = Vec::new();
+    if !target.is_field_locked(&Locked::Overview) {
+        clear(
+            &mut target.description,
+            &source.description,
+            F::Description,
+            &mut cleared,
+        );
+    }
+    if !target.is_field_locked(&Locked::Runtime) {
+        clear(
+            &mut target.runtime,
+            &source.runtime,
+            F::Runtime,
+            &mut cleared,
+        );
+    }
+    if !target.is_field_locked(&Locked::ProductionLocations) {
+        clear(
+            &mut target.country,
+            &source.country,
+            F::Country,
+            &mut cleared,
+        );
+    }
+    clear(
+        &mut target.released_at,
+        &source.released_at,
+        F::ReleasedAt,
+        &mut cleared,
+    );
+    clear(
+        &mut target.digital_released_at,
+        &source.digital_released_at,
+        F::DigitalReleasedAt,
+        &mut cleared,
+    );
+    clear(
+        &mut target.original_language,
+        &source.original_language,
+        F::OriginalLanguage,
+        &mut cleared,
+    );
+    clear(&mut target.status, &source.status, F::Status, &mut cleared);
+    clear(
+        &mut target.end_date,
+        &source.end_date,
+        F::EndDate,
+        &mut cleared,
+    );
+    target
+        .cleared
+        .extend(cleared);
+
+    if source
+        .trailers
+        .is_none()
+    {
+        target.trailers = Some(Vec::new());
+    }
+}
+
+/// An addon not asked because a rate limit outlasts the fetch timeout.
+#[derive(Debug, thiserror::Error)]
+#[error("shared rate limit cooldown ({0:?}) exceeds the fetch timeout")]
+struct CooldownSkipped(Duration);
+
+/// Default display title for a season: Jellyfin calls season 0 "Specials"
+/// (a per-library-configurable name there; a fixed default here).
+pub(crate) fn season_title(idx: i64) -> String {
+    if idx == 0 {
+        "Specials".to_string()
+    } else {
+        format!("Season {idx}")
     }
 }
 
 pub(crate) fn apply_title_format(media: &mut db::Media) {
-    if media.kind == db::MediaKind::Season {
-        media.title = format!(
-            "Season {}",
+    if media.kind == db::MediaKind::Season
+        && !media.is_field_locked(&db::MetadataField::Name)
+    {
+        media.title = season_title(
             media
                 .idx
-                .unwrap_or(1)
+                .unwrap_or(1),
         );
     }
     if media.kind == db::MediaKind::Episode {
@@ -750,8 +877,25 @@ fn series_is_active(status: &Option<db::MediaStatus>) -> bool {
     )
 }
 
+/// Whether an episode is still recent (or upcoming) enough to be re-fetched on
+/// every pass instead of only until it has been refreshed once.
+///
+/// The row coming out of a tree fetch is freshly parsed, so it usually has no
+/// `digital_released_at` (TMDB episodes only carry their air date in
+/// `released_at`). Look at the stored digital date first, then the fetched one,
+/// then the air date; an episode with no date at all is treated as active.
 fn episode_in_active_window(child: &db::Media) -> bool {
-    match child.digital_released_at {
+    episode_in_active_window_with(child, None)
+}
+
+fn episode_in_active_window_with(
+    child: &db::Media,
+    stored_digital: Option<chrono::NaiveDateTime>,
+) -> bool {
+    match stored_digital
+        .or(child.digital_released_at)
+        .or(child.released_at)
+    {
         None => true,
         Some(dt) => {
             let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(180);
@@ -775,6 +919,67 @@ fn child_refresh_force(
     } else {
         None
     }
+}
+
+/// Merges remote results from several addons (each in its own order, in
+/// priority order) into one list: stored titles get their row's id, and a
+/// title more than one addon returned is kept once, the higher-priority copy
+/// at the best rank any addon gave it.
+async fn merge_remote_results(
+    ctx: &AppContext,
+    per_addon: Vec<Vec<db::Media>>,
+) -> Vec<db::Media> {
+    let (mut results, ranks) = interleaved_ranks(per_addon);
+    // Adopt before deduping: two addons' copies of a stored item end up
+    // with the same id even when they carry different external ids.
+    db::Media::adopt_existing_rows(&ctx.db, &mut results).await;
+    let earliest = |kept: &mut usize, dropped: usize| *kept = (*kept).min(dropped);
+    let mut ranked = db::Media::dedupe_by_title_year_with(
+        db::Media::dedupe_by_identity_with(
+            results
+                .into_iter()
+                .zip(ranks)
+                .collect(),
+            earliest,
+        ),
+        earliest,
+    );
+    ranked.sort_by_key(|(_, rank)| *rank);
+    ranked
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+}
+
+/// Holds remote stubs for an hour, so opening one imports it.
+pub(crate) fn stash_remote_stubs(ctx: &AppContext, stubs: &[db::Media]) {
+    for m in stubs {
+        ctx.store
+            .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
+    }
+}
+
+/// Flattens the addons' search answers in priority order, with each result's
+/// rank in a round robin over the addons: every addon's first result, then
+/// every addon's second, and so on. Appended one addon after another, a lower
+/// priority addon's best match ranked below the other's loosest one.
+fn interleaved_ranks(per_addon: Vec<Vec<db::Media>>) -> (Vec<db::Media>, Vec<usize>) {
+    let addons = per_addon.len();
+    let mut results = Vec::new();
+    let mut ranks = Vec::new();
+    for (addon, list) in per_addon
+        .into_iter()
+        .enumerate()
+    {
+        for (position, media) in list
+            .into_iter()
+            .enumerate()
+        {
+            results.push(media);
+            ranks.push(position * addons + addon);
+        }
+    }
+    (results, ranks)
 }
 
 fn apply_meta(media: &mut db::Media, mut patch: db::Media, replace: bool) {
@@ -914,6 +1119,7 @@ pub fn registered_presets() -> Vec<Box<dyn AddonPreset>> {
 pub trait AddonPreset: Send + Sync {
     fn id(&self) -> &'static str;
     fn metadata(&self) -> AddonMetadata;
+
     fn from_cfg(
         &self,
         addon_id: Uuid,
@@ -972,16 +1178,53 @@ pub trait IndexAddon: Send + Sync {
         progress: ProgressReporter,
     ) -> Result<()>;
     async fn purge_index(&self, ctx: &AppContext, addon: &Addon) -> Result<()>;
+
+    /// Best-available estimate of how many items this addon's index holds —
+    /// used to size `RefreshLibrary`'s overall progress total before this
+    /// addon's own `refresh_index` has run, and again afterward to correct
+    /// that estimate against the real count. `None` when nothing is known
+    /// yet (e.g. this addon has never completed a scan).
+    async fn index_estimate(&self, _ctx: &AppContext, _addon: &Addon) -> Option<usize> {
+        None
+    }
 }
 
 #[async_trait]
 pub trait CatalogAddon: Send + Sync {
     async fn catalog_list(&self, ctx: &AppContext) -> Result<Vec<CatalogInfo>>;
+    async fn refresh_catalog_guides(
+        &self,
+        _ctx: &AppContext,
+        _catalogs: &[ResolvedCatalog],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     async fn catalog_stream(
         &self,
         ctx: &AppContext,
         local_id: &str,
     ) -> Result<Option<Pin<Box<dyn Stream<Item = db::Media> + Send>>>>;
+
+    /// Same as `catalog_stream`, but reports whether the stream ended
+    /// normally. Sources that can stop partway on a failure override this;
+    /// the default treats every stream as complete.
+    async fn catalog_stream_tracked(
+        &self,
+        ctx: &AppContext,
+        local_id: &str,
+    ) -> Result<Option<CatalogStream>> {
+        Ok(self
+            .catalog_stream(ctx, local_id)
+            .await?
+            .map(CatalogStream::from))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImageFetchOptions {
+    pub image_type: Option<api::ImageType>,
+    pub include_all_languages: bool,
 }
 
 #[async_trait]
@@ -1000,11 +1243,30 @@ pub trait MetaAddon: Send + Sync {
     /// Called after all items for a given meta_id have been processed.
     /// Addons can use this to evict per-series caches they built during the run.
     fn on_series_done(&self, _meta_id: &str) {}
+    /// Called when `meta_fetch` was cancelled by the caller's own timeout
+    /// rather than returning an `Err` on its own. `tokio::time::timeout`
+    /// drops the in-flight future instead of letting it run to completion,
+    /// so the addon's own error-handling code inside `meta_fetch` never runs
+    /// and never gets a chance to remember the failure — this is the only
+    /// place that can tell the addon a timeout happened for `media`.
+    fn on_meta_fetch_timeout(&self, _media: &db::Media) {}
+    /// Time left before this addon's shared upstream cooldown (see
+    /// `SharedRateLimit`) clears, or `Duration::ZERO` if it has none or isn't
+    /// currently blocked. `refresh_meta` checks this before starting a
+    /// timeout-bounded `meta_fetch` call: a cooldown longer than the timeout
+    /// would otherwise consume the entire budget just waiting, and the call
+    /// gets killed before ever sending a request — indistinguishable from a
+    /// genuinely hung addon, but really just the rate limiter working as
+    /// intended.
+    async fn rate_limit_cooldown(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Fetch remote image candidates for manual image selection in the UI.
     async fn images_fetch(
         &self,
-        media: &db::Media,
-        ctx: &AppContext,
+        _media: &db::Media,
+        _ctx: &AppContext,
+        _options: ImageFetchOptions,
     ) -> Result<Vec<crate::api::RemoteImageInfo>> {
         Ok(vec![])
     }
@@ -1018,6 +1280,14 @@ pub trait TreeAddon: Send + Sync {
         root: &db::Media,
         ctx: &AppContext,
     ) -> Result<Option<Vec<db::Media>>>;
+    /// Time left before this addon's shared upstream cooldown clears. See
+    /// `MetaAddon::rate_limit_cooldown` — the same reasoning applies here:
+    /// `get_direct_children` bounds this call with a timeout, and without
+    /// this check a long cooldown would consume that whole budget waiting,
+    /// indistinguishable from a genuinely hung tree fetch.
+    async fn rate_limit_cooldown(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 #[async_trait]
@@ -1030,6 +1300,32 @@ pub trait SearchAddon: Send + Sync {
         limit: usize,
         ctx: &AppContext,
     ) -> Result<Option<Vec<db::Media>>>;
+
+    /// Titles of this query's results in `language`, keyed by the id
+    /// `search` gives each result. For readers whose metadata language isn't
+    /// the server default; results missing from the map keep their title.
+    async fn search_titles_in(
+        &self,
+        _kind: &db::MediaKind,
+        _query: &str,
+        _ctx: &AppContext,
+        _language: &remux_sdks::remux::MetadataLanguage,
+    ) -> std::collections::HashMap<Uuid, String> {
+        std::collections::HashMap::new()
+    }
+
+    /// Titles `person` is credited on, as remote stubs like `search` returns,
+    /// with their titles in `language` where they differ (like
+    /// `search_titles_in`). Only asked when the person's own page lists
+    /// their titles.
+    async fn person_credits(
+        &self,
+        _person: &db::Media,
+        _ctx: &AppContext,
+        _language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, std::collections::HashMap<Uuid, String>)> {
+        Ok(Default::default())
+    }
 }
 
 #[derive(Clone)]
@@ -1039,14 +1335,49 @@ pub struct SubtitleInfo {
     pub lang: Option<String>,
     pub is_forced: bool,
     pub is_hi: bool,
+    /// Release name supplied by the subtitle provider, if any.
+    pub filename: Option<String>,
+    pub from_trusted: Option<bool>,
+    pub ai_translated: Option<bool>,
+}
+
+/// The release being played, so an addon can return subtitles made for that
+/// exact file instead of a generic list for the title. All fields are optional;
+/// addons that can't use them ignore the query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubtitleQuery {
+    pub filename: Option<String>,
+    pub video_size: Option<i64>,
+}
+
+impl SubtitleQuery {
+    fn cache_suffix(&self) -> String {
+        if self == &Self::default() {
+            return String::new();
+        }
+        format!(
+            ":{}:{}",
+            self.filename
+                .as_deref()
+                .unwrap_or(""),
+            self.video_size
+                .map_or(String::new(), |size| size.to_string())
+        )
+    }
 }
 
 #[async_trait]
 pub trait SubtitleAddon: Send + Sync {
     fn supports(&self, media: &db::Media) -> bool;
+    /// Its subtitles are files next to the library's videos, read from the
+    /// database rather than a provider over the network.
+    fn is_local(&self) -> bool {
+        false
+    }
     async fn subtitle_fetch(
         &self,
         media: &db::Media,
+        query: &SubtitleQuery,
         db: &SqlitePool,
     ) -> Result<Vec<SubtitleInfo>>;
 }
@@ -1075,8 +1406,8 @@ pub trait StreamAddon: Send + Sync {
     /// Only called when `StreamDescriptor::addon_id()` points to this addon.
     async fn serve_stream(
         &self,
-        descriptor: &crate::stream::StreamDescriptor,
-        headers: &axum::http::HeaderMap,
+        _descriptor: &crate::stream::StreamDescriptor,
+        _headers: &axum::http::HeaderMap,
     ) -> axum_anyhow::ApiResult<axum::response::Response> {
         Err(axum_anyhow::ApiError::builder()
             .status(axum::http::StatusCode::BAD_REQUEST)
@@ -1115,62 +1446,6 @@ pub trait LyricAddon: Send + Sync {
     async fn lyric_get_by_id(&self, id: &str) -> Result<Option<LyricDto>>;
 }
 
-/// A single popularity snapshot emitted by a `MetricsAddon`.
-/// Popularity score normalized to \[0.0, 100.0\].
-///
-/// All `MetricsAddon` implementations must emit values in this range.
-/// Use `MetricValue::from_raw(raw, source_max)` to normalize a raw source value.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct MetricValue(f64);
-
-impl MetricValue {
-    /// Normalize a raw source value: `(raw / source_max) * 100`, clamped to \[0, 100\].
-    pub fn from_raw(raw: f64, source_max: f64) -> Self {
-        Self(((raw / source_max) * 100.0).clamp(0.0, 100.0))
-    }
-
-    /// Construct from an already-normalized value, clamping to \[0, 100\].
-    pub fn from_normalized(v: f64) -> Self {
-        Self(v.clamp(0.0, 100.0))
-    }
-
-    pub fn get(self) -> f64 {
-        self.0
-    }
-}
-
-/// Each addon computes the `value` internally from its own source data.
-/// Values must be in \[0.0, 100.0\]; use `MetricValue::from_raw` to normalize.
-#[derive(Debug, Clone)]
-pub struct MetricSnapshot {
-    pub source: String,
-    pub external_id: String,
-    pub value: MetricValue,
-    pub date: chrono::NaiveDate,
-    pub media_id: Option<uuid::Uuid>,
-    pub media_raw: Option<String>,
-}
-
-/// Per-run context passed to `MetricsAddon::metric`. Carries only what addons
-/// need (static config + pre-fetched settings) — addons must not touch the DB.
-#[derive(Clone)]
-pub struct MetricsCtx {
-    pub config: Arc<crate::Config>,
-    pub settings: api::ServerConfiguration,
-}
-
-#[async_trait]
-pub trait MetricsAddon: AddonKind + Send + Sync {
-    /// Fetch a popularity metric for a single media item.
-    /// Returns `None` if this addon has no data for the item.
-    /// Values in `MetricSnapshot.value` must be in \[0.0, 100.0\].
-    async fn metric(
-        &self,
-        media: &db::Media,
-        ctx: &MetricsCtx,
-    ) -> Result<Option<MetricSnapshot>>;
-}
-
 // ---------------------------------------------------------------------------
 // AddonCapabilities — produced by AddonPreset::from_cfg
 // ---------------------------------------------------------------------------
@@ -1178,6 +1453,11 @@ pub trait MetricsAddon: AddonKind + Send + Sync {
 #[derive(Clone, Default)]
 pub struct AddonCapabilities {
     pub metadata: AddonMetadata,
+    /// The live manifest could not be fetched when the addon was loaded, so
+    /// `metadata` is the preset's static fallback. Such an addon re-checks its
+    /// manifest per request (see `AddonRuntime::live_id_prefixes`) and is
+    /// skipped while that still fails.
+    pub manifest_unreachable: bool,
     pub kind: Option<Arc<dyn AddonKind>>,
     pub catalog: Option<Arc<dyn CatalogAddon>>,
     pub meta: Option<Arc<dyn MetaAddon>>,
@@ -1188,7 +1468,6 @@ pub struct AddonCapabilities {
     pub segment: Option<Arc<dyn SegmentAddon>>,
     pub lyric: Option<Arc<dyn LyricAddon>>,
     pub index: Option<Arc<dyn IndexAddon>>,
-    pub metrics: Option<Arc<dyn MetricsAddon>>,
     pub media_tracker: Option<Arc<dyn media_tracker::MediaTrackerAddon>>,
 }
 
@@ -1255,6 +1534,7 @@ impl AddonRuntime {
                                 .clone()
                         })
                         .unwrap_or_default(),
+                    collection: state.is_some_and(|s| s.collection),
                     provider_catalog_id: info.provider_catalog_id,
                     name: info.name,
                     media_kind: info.media_kind,
@@ -1280,13 +1560,8 @@ impl AddonRuntime {
         }
         self.row
             .types
-            .is_empty()
-            || kind_in_type_list(
-                kind,
-                &self
-                    .row
-                    .types,
-            )
+            .as_deref()
+            .is_none_or(|types| kind_in_type_list(kind, types))
     }
 
     /// Returns the `idPrefixes` declared for a resource in the live manifest metadata,
@@ -1302,6 +1577,80 @@ impl AddonRuntime {
                     .as_deref()
             })
     }
+
+    /// The id prefixes `kind` is limited to, or `Err` when the addon's manifest
+    /// couldn't be loaded and it should be skipped. An addon whose manifest
+    /// failed at load is asked again here; it answers from its cache, and
+    /// after a failure only retries once per cooldown.
+    async fn live_id_prefixes(
+        &self,
+        kind: &ResourceType,
+    ) -> Result<Option<std::borrow::Cow<'_, [String]>>> {
+        if !self
+            .caps
+            .manifest_unreachable
+        {
+            return Ok(self
+                .resource_id_prefixes(kind)
+                .map(std::borrow::Cow::Borrowed));
+        }
+        let info = match &self
+            .caps
+            .kind
+        {
+            Some(k) => {
+                k.available_info()
+                    .await?
+            }
+            None => None,
+        };
+        let Some((resources, _)) = info else {
+            return Ok(None);
+        };
+        let resource = resources
+            .iter()
+            .find(|r| &r.name == kind)
+            .ok_or_else(|| anyhow!("manifest does not declare {kind}"))?;
+        Ok(resource
+            .id_prefixes
+            .clone()
+            .map(std::borrow::Cow::Owned))
+    }
+}
+
+/// How long one addon's streams for an item are reused before it is asked again.
+pub(crate) const STREAMS_TTL_SECS: i64 = 60;
+
+/// The addons among `addons` with no streams fetched for `media_id`, or
+/// fetched more than [`STREAMS_TTL_SECS`] ago.
+fn stale_stream_addons(media_id: Uuid, addons: &[Uuid]) -> Vec<Uuid> {
+    let fresh = db::Media::stream_addons_refreshed(media_id);
+    let now = chrono::Utc::now().naive_utc();
+    addons
+        .iter()
+        .copied()
+        .filter(|id| {
+            !fresh
+                .get(id)
+                .is_some_and(|r| (now - *r).num_seconds() < STREAMS_TTL_SECS)
+        })
+        .collect()
+}
+
+/// The ids of the stream addons among `addons`, in the same order.
+fn stream_ids(addons: &[AddonRuntime]) -> Arc<[Uuid]> {
+    addons
+        .iter()
+        .filter(|r| {
+            r.row
+                .resources
+                .contains(&ResourceType::Stream)
+        })
+        .map(|r| {
+            r.row
+                .id
+        })
+        .collect()
 }
 
 /// Returns true when `runtime` should run for the given user context.
@@ -1337,7 +1686,7 @@ fn user_scoped(runtime: &AddonRuntime, override_ids: Option<&[Uuid]>) -> bool {
 /// `supports_type` believe an anime/series-only addon serves only movies,
 /// excluding it from `addons_for::<dyn StreamAddon>` for every
 /// Series/Season/Episode lookup.
-fn recognized_manifest_media_kind(
+pub(crate) fn recognized_manifest_media_kind(
     t: sdks::stremio::MediaType,
 ) -> Option<sdks::remux::MediaKind> {
     use sdks::{remux::MediaKind as MK, stremio::MediaType as MT};
@@ -1348,8 +1697,9 @@ fn recognized_manifest_media_kind(
         MT::Album => MK::Album,
         MT::Artist => MK::Artist,
         MT::Track => MK::Track,
-        MT::Events => MK::TvProgram,
+        MT::Events => MK::TvChannel,
         MT::Other(s) => match s.as_str() {
+            t if crate::db::is_live_tv_type_alias(t) => MK::TvChannel,
             "episode" => MK::Episode,
             "season" => MK::Season,
             "person" => MK::Person,
@@ -1370,9 +1720,117 @@ fn kind_in_type_list(kind: &db::MediaKind, list: &[db::MediaKind]) -> bool {
             && list.contains(&db::MediaKind::Series))
 }
 
+pub(crate) type ManifestInfo = (
+    Vec<remux_sdks::stremio::ResourceRef>,
+    Vec<remux_sdks::stremio::MediaType>,
+);
+
+const MANIFEST_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+enum ManifestState {
+    Empty,
+    Loaded(ManifestInfo),
+    Failed { at: Instant, error: String },
+}
+
+/// Remembers an addon's manifest once it loaded, and after a failure answers
+/// from the failure until the cooldown passes, so an unreachable addon is
+/// retried at most once per cooldown however often it is asked.
+pub(crate) struct ManifestCache {
+    state: tokio::sync::Mutex<ManifestState>,
+}
+
+impl Default for ManifestCache {
+    fn default() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(ManifestState::Empty),
+        }
+    }
+}
+
+impl ManifestCache {
+    pub(crate) async fn get_or_fetch<F, Fut>(&self, fetch: F) -> Result<ManifestInfo>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<ManifestInfo>>,
+    {
+        let mut state = self
+            .state
+            .lock()
+            .await;
+        match &*state {
+            ManifestState::Loaded(info) => return Ok(info.clone()),
+            ManifestState::Failed { at, error }
+                if at.elapsed() < MANIFEST_FAILURE_COOLDOWN =>
+            {
+                return Err(anyhow!("{error}"));
+            }
+            _ => {}
+        }
+        match fetch().await {
+            Ok(info) => {
+                *state = ManifestState::Loaded(info.clone());
+                Ok(info)
+            }
+            Err(e) => {
+                *state = ManifestState::Failed {
+                    at: Instant::now(),
+                    error: format!("{e:#}"),
+                };
+                Err(e)
+            }
+        }
+    }
+}
+
+fn apply_manifest_info(
+    caps: &mut AddonCapabilities,
+    resource_refs: Vec<remux_sdks::stremio::ResourceRef>,
+    raw_types: Vec<remux_sdks::stremio::MediaType>,
+) {
+    caps.metadata
+        .supported_resources = resource_refs;
+    if !raw_types.is_empty() {
+        caps.metadata
+            .supported_types = raw_types
+            .into_iter()
+            .filter_map(recognized_manifest_media_kind)
+            .collect();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AddonService
 // ---------------------------------------------------------------------------
+
+/// How long a search waits for a reader's translated titles after its
+/// server-language results arrive.
+const TRANSLATED_SEARCH_GRACE: Duration = Duration::from_secs(1);
+
+/// `main`'s output, and `extra`'s if it is done by then or within
+/// [`TRANSLATED_SEARCH_GRACE`] after.
+async fn with_grace<A, B: Default>(
+    main: impl std::future::Future<Output = A>,
+    extra: impl std::future::Future<Output = B>,
+) -> (A, B) {
+    let main = main.fuse();
+    let extra = extra.fuse();
+    futures::pin_mut!(main, extra);
+    let mut early = None;
+    let a = loop {
+        futures::select! {
+            a = main => break a,
+            b = extra => early = Some(b),
+        }
+    };
+    let b = match early {
+        Some(b) => b,
+        None => tokio::time::timeout(TRANSLATED_SEARCH_GRACE, extra)
+            .await
+            .unwrap_or_default(),
+    };
+    (a, b)
+}
 
 #[derive(Clone)]
 pub struct AddonService {
@@ -1407,7 +1865,13 @@ impl PickCap<dyn MetaAddon> for AddonRuntime {
         else {
             return false;
         };
-        if let Some(prefixes) = self.resource_id_prefixes(&ResourceType::Meta) {
+        let Ok(prefixes) = self
+            .live_id_prefixes(&ResourceType::Meta)
+            .await
+        else {
+            return false;
+        };
+        if let Some(prefixes) = prefixes.as_deref() {
             let gp_ext = media
                 .grandparent
                 .as_deref()
@@ -1439,7 +1903,13 @@ impl PickCap<dyn StreamAddon> for AddonRuntime {
         {
             return false;
         }
-        if let Some(prefixes) = self.resource_id_prefixes(&ResourceType::Stream) {
+        let Ok(prefixes) = self
+            .live_id_prefixes(&ResourceType::Stream)
+            .await
+        else {
+            return false;
+        };
+        if let Some(prefixes) = prefixes.as_deref() {
             let gp_ext = media
                 .grandparent
                 .as_deref()
@@ -1477,7 +1947,13 @@ impl PickCap<dyn SubtitleAddon> for AddonRuntime {
         {
             return false;
         }
-        if let Some(prefixes) = self.resource_id_prefixes(&ResourceType::Subtitles) {
+        let Ok(prefixes) = self
+            .live_id_prefixes(&ResourceType::Subtitles)
+            .await
+        else {
+            return false;
+        };
+        if let Some(prefixes) = prefixes.as_deref() {
             let gp_ext = media
                 .grandparent
                 .as_deref()
@@ -1549,6 +2025,45 @@ impl AddonService {
         T: ?Sized + Send + Sync + 'static,
         AddonRuntime: PickCap<T>,
     {
+        let candidates = self
+            .scoped_for(media, db, user_id)
+            .await;
+        let picks = futures::future::join_all(
+            candidates
+                .iter()
+                .map(|r| PickCap::<T>::pick(r, media)),
+        )
+        .await;
+        candidates
+            .into_iter()
+            .zip(picks)
+            .filter_map(|(r, picked)| picked.then_some(r))
+            .collect()
+    }
+
+    /// The addons `user_id` is scoped to for `media`, before the per-capability
+    /// pick: [`Self::scoped`] narrowed to the addons that serve `media`'s kind.
+    async fn scoped_for(
+        &self,
+        media: &db::Media,
+        db: &SqlitePool,
+        user_id: Option<Uuid>,
+    ) -> Vec<AddonRuntime> {
+        let mut out = self
+            .scoped(db, user_id)
+            .await;
+        out.retain(|r| r.supports_type(&media.kind));
+        out
+    }
+
+    /// The addons `user_id` is scoped to: system addons plus the user's
+    /// `addon_users` override (or the defaults), in override priority order.
+    /// Empty when the override can't be loaded.
+    async fn scoped(
+        &self,
+        db: &SqlitePool,
+        user_id: Option<Uuid>,
+    ) -> Vec<AddonRuntime> {
         let override_ids = match user_id {
             Some(uid) => match addon::user_addon_override(db, uid).await {
                 Ok(ids) => ids,
@@ -1559,19 +2074,13 @@ impl AddonService {
             },
             None => None,
         };
-        let all = self
+        let mut out: Vec<AddonRuntime> = self
             .inner
-            .load();
-        let mut out = Vec::new();
-        for r in all
+            .load()
             .iter()
-            .filter(|r| r.supports_type(&media.kind))
             .filter(|r| user_scoped(r, override_ids.as_deref()))
-        {
-            if PickCap::<T>::pick(r, media).await {
-                out.push(r.clone());
-            }
-        }
+            .cloned()
+            .collect();
         if let Some(ids) = &override_ids {
             out.sort_by_key(|r| {
                 ids.iter()
@@ -1636,9 +2145,9 @@ impl AddonService {
     ) -> Result<Vec<AddonRuntime>> {
         let presets = registered_presets();
         let addons = Addon::list(db).await?;
-        let mut runtimes = Vec::new();
+        let mut pending = Vec::new();
 
-        for mut addon in addons
+        for addon in addons
             .into_iter()
             .filter(|a| a.enabled)
         {
@@ -1668,34 +2177,7 @@ impl AddonService {
                 Ok(mut caps) => {
                     // Start with the preset's static metadata, then upgrade with live manifest data.
                     caps.metadata = preset.metadata();
-                    if let Some(ref kind) = caps.kind {
-                        match kind
-                            .available_info()
-                            .await
-                        {
-                            Ok(Some((resource_refs, raw_types))) => {
-                                caps.metadata
-                                    .supported_resources = resource_refs;
-                                if !raw_types.is_empty() {
-                                    caps.metadata
-                                        .supported_types = raw_types
-                                        .into_iter()
-                                        .filter_map(recognized_manifest_media_kind)
-                                        .collect();
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                warn!(
-                                    addon_id = %addon.id,
-                                    name = %addon.name,
-                                    error = %e,
-                                    "failed to fetch addon manifest at load time"
-                                );
-                            }
-                        }
-                    }
-                    runtimes.push(AddonRuntime { row: addon, caps });
+                    pending.push((addon, caps));
                 }
                 Err(e) => warn!(
                     addon_id = %addon.id,
@@ -1705,6 +2187,44 @@ impl AddonService {
                 ),
             }
         }
+
+        // Manifests are fetched concurrently so N stalled addons cost one
+        // timeout window, not N.
+        let runtimes = futures::future::join_all(
+            pending
+                .into_iter()
+                .map(|(addon, mut caps)| async move {
+                    if let Some(kind) = caps
+                        .kind
+                        .clone()
+                    {
+                        match kind
+                            .available_info()
+                            .await
+                        {
+                            Ok(Some((resource_refs, raw_types))) => {
+                                apply_manifest_info(
+                                    &mut caps,
+                                    resource_refs,
+                                    raw_types,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                caps.manifest_unreachable = true;
+                                warn!(
+                                    addon_id = %addon.id,
+                                    name = %addon.name,
+                                    error = %e,
+                                    "failed to fetch addon manifest at load time"
+                                );
+                            }
+                        }
+                    }
+                    AddonRuntime { row: addon, caps }
+                }),
+        )
+        .await;
         Ok(runtimes)
     }
 
@@ -1750,6 +2270,7 @@ impl AddonService {
             .cloned()
     }
 
+    /// The addons with catalogs that have Catalog ticked.
     pub fn catalog_addons(&self) -> Vec<AddonRuntime> {
         self.inner
             .load()
@@ -1757,162 +2278,12 @@ impl AddonService {
             .filter(|r| {
                 r.catalog
                     .is_some()
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub fn metrics_addons(&self) -> Vec<AddonRuntime> {
-        self.inner
-            .load()
-            .iter()
-            .filter(|r| {
-                r.metrics
-                    .is_some()
                     && r.row
                         .resources
-                        .contains(&ResourceType::Metrics)
+                        .contains(&ResourceType::Catalog)
             })
             .cloned()
             .collect()
-    }
-
-    pub async fn snapshot_all_metrics(
-        &self,
-        ctx: &AppContext,
-        progress: ProgressReporter,
-    ) -> Result<()> {
-        use futures::stream::{self, StreamExt as _};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        let addons = self.metrics_addons();
-        if addons.is_empty() {
-            progress.set(100.0);
-            return Ok(());
-        }
-
-        let settings = db::Settings::get_config_or_default(&ctx.db).await;
-        let metrics_ctx = MetricsCtx {
-            config: Arc::new(
-                ctx.config
-                    .clone(),
-            ),
-            settings,
-        };
-
-        let total: u64 = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM media WHERE kind IN ('movie', 'series')",
-        )
-        .fetch_one(&ctx.db)
-        .await
-        .unwrap_or(0) as u64;
-
-        let num_addons = addons.len() as u64;
-        let grand_total = total * num_addons;
-        // Shared counter: done items + newly fetched items across all addon loops.
-        let processed = Arc::new(AtomicU64::new(0));
-
-        const PAGE: u32 = 250;
-        const CONCURRENCY: usize = 25;
-
-        // Each addon runs its own independent paging loop concurrently.
-        // This way a rate-limited addon (e.g. Trakt sleeping 5 min) doesn't
-        // stall the others.
-        futures::future::join_all(
-            addons
-                .iter()
-                .map(|runtime| {
-                    let addon = runtime.metrics.as_ref().unwrap().clone();
-                    let metrics_ctx = metrics_ctx.clone();
-                    let progress = progress.clone();
-                    let processed = Arc::clone(&processed);
-                    async move {
-                        let done: std::collections::HashSet<uuid::Uuid> =
-                            sqlx::query_scalar::<_, Option<uuid::Uuid>>(
-                                "SELECT media_id FROM popularity_raw \
-                                 WHERE source = ? AND date = date('now') AND media_id IS NOT NULL",
-                            )
-                            .bind(addon.id())
-                            .fetch_all(&ctx.db)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .flatten()
-                            .collect();
-
-                        tracing::info!(
-                            source = addon.id(),
-                            already_fetched = done.len(),
-                            remaining = (total as usize).saturating_sub(done.len()),
-                            "starting metrics fetch"
-                        );
-
-                        // Credit already-fetched items immediately so progress
-                        // reflects a resumed or partial run from the start.
-                        if grand_total > 0 && !done.is_empty() {
-                            let n = processed.fetch_add(done.len() as u64, Ordering::Relaxed)
-                                + done.len() as u64;
-                            progress.set((n as f64 / grand_total as f64 * 100.0).min(99.0));
-                        }
-
-                        let mut offset = 0u32;
-                        loop {
-                            let page = db::Media::get_by_filter(
-                                &ctx.db,
-                                &db::MediaFilter {
-                                    kind: Some(vec![db::MediaKind::Movie, db::MediaKind::Series]),
-                                    limit: Some(PAGE),
-                                    offset: Some(offset),
-                                    total_count: false,
-                                    ..Default::default()
-                                },
-                            )
-                            .await?
-                            .records;
-
-                            if page.is_empty() {
-                                break;
-                            }
-
-                            let batch: Vec<_> =
-                                page.into_iter().filter(|m| !done.contains(&m.id)).collect();
-                            offset += PAGE;
-                            if batch.is_empty() {
-                                continue;
-                            }
-
-                            let batch_len = batch.len() as u64;
-                            let snapshots: Vec<MetricSnapshot> = stream::iter(batch)
-                                .map(|item| {
-                                    let addon = addon.clone();
-                                    let ctx = metrics_ctx.clone();
-                                    async move { addon.metric(&item, &ctx).await.ok().flatten() }
-                                })
-                                .buffer_unordered(CONCURRENCY)
-                                .filter_map(|s| async move { s })
-                                .collect()
-                                .await;
-
-                            if !snapshots.is_empty() {
-                                bulk_insert_snapshots(ctx, &snapshots).await?;
-                            }
-
-                            if grand_total > 0 {
-                                let n = processed.fetch_add(batch_len, Ordering::Relaxed)
-                                    + batch_len;
-                                progress.set((n as f64 / grand_total as f64 * 100.0).min(99.0));
-                            }
-                        }
-                        Ok::<(), anyhow::Error>(())
-                    }
-                }),
-        )
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-
-        progress.set(100.0);
-        Ok(())
     }
 
     /// Returns `(addon, catalogs)` pairs for every catalog-capable addon that could
@@ -1984,38 +2355,89 @@ impl AddonService {
         Ok(())
     }
 
-    pub async fn refresh_indexes(
-        &self,
-        ctx: &AppContext,
-        progress: ProgressReporter,
-    ) -> Result<()> {
-        let addons: Vec<AddonRuntime> = self
-            .inner
+    /// Rough per-addon item-count guess when an addon has never been scanned
+    /// before (so `IndexAddon::index_estimate` has nothing to go on yet) —
+    /// just enough to size the progress total sensibly; corrected against the
+    /// real count as soon as that addon's own scan completes.
+    const INDEX_ESTIMATE_FALLBACK: usize = 250;
+
+    fn indexable_addons(&self) -> Vec<AddonRuntime> {
+        self.inner
             .load()
             .iter()
             .filter(|r| {
                 r.row
                     .enabled
+                    && r.index
+                        .is_some()
             })
             .cloned()
-            .collect();
-        let total = addons.len();
-        for (idx, runtime) in addons
-            .iter()
-            .enumerate()
-        {
-            if let Some(index) = &runtime.index {
-                let sub = progress.step(idx, total);
-                if let Err(e) = index
-                    .refresh_index(ctx, &runtime.row, sub)
-                    .await
-                {
-                    warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
-                }
-            }
+            .collect()
+    }
+
+    /// Sum of each indexable addon's best-known item count (its last real
+    /// scan size, or a fallback guess when it's never been scanned) — sizes
+    /// `RefreshLibrary`'s overall progress total before `refresh_indexes` has
+    /// actually run.
+    pub async fn estimate_index_items(&self, ctx: &AppContext) -> usize {
+        let mut total = 0usize;
+        for runtime in self.indexable_addons() {
+            let Some(index) = &runtime.index else {
+                continue;
+            };
+            total += index
+                .index_estimate(ctx, &runtime.row)
+                .await
+                .unwrap_or(Self::INDEX_ESTIMATE_FALLBACK);
         }
-        progress.set(100.0);
-        Ok(())
+        total
+    }
+
+    /// Refreshes every enabled addon's index, weighting each addon's slice of
+    /// `item_progress` by its own item-count estimate (correcting that
+    /// estimate against the real count once its scan completes) rather than
+    /// splitting the range evenly — an addon that's disabled or has nothing to
+    /// do no longer eats an equal share of the bar regardless of its actual
+    /// size. Returns the real total item count indexed, for the caller to use
+    /// as the base offset for the next phase.
+    pub async fn refresh_indexes(
+        &self,
+        ctx: &AppContext,
+        item_progress: &ItemProgress,
+        base: usize,
+    ) -> Result<usize> {
+        let addons = self.indexable_addons();
+        info!(addons = addons.len(), "starting index refresh");
+        let start = std::time::Instant::now();
+        let mut offset = base;
+        for runtime in &addons {
+            let Some(index) = &runtime.index else {
+                continue;
+            };
+            let estimate = index
+                .index_estimate(ctx, &runtime.row)
+                .await
+                .unwrap_or(Self::INDEX_ESTIMATE_FALLBACK);
+            let sub = item_progress.child(offset, estimate);
+            if let Err(e) = index
+                .refresh_index(ctx, &runtime.row, sub.clone())
+                .await
+            {
+                warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
+            }
+            // Always finish this addon's own slice, whether it succeeded or
+            // failed — otherwise a failure can leave the bar sitting at this
+            // addon's starting point until unrelated later work moves it.
+            sub.set(100.0);
+            let actual = index
+                .index_estimate(ctx, &runtime.row)
+                .await
+                .unwrap_or(estimate);
+            item_progress.adjust_total(actual as i64 - estimate as i64);
+            offset += actual;
+        }
+        info!(addons = addons.len(), elapsed = ?start.elapsed(), items = offset - base, "index refresh complete");
+        Ok(offset - base)
     }
 
     pub fn get_catalog(&self, id: Uuid) -> Option<Arc<dyn CatalogAddon>> {
@@ -2085,7 +2507,7 @@ impl AddonService {
         }))
     }
 
-    #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
+    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(id = %media.id, title = %media.title, kind = %media.kind, force_refresh))]
     pub async fn refresh_meta(
         &self,
         media: &mut db::Media,
@@ -2095,27 +2517,93 @@ impl AddonService {
     ) -> Result<()> {
         media
             .grandparent(&ctx.db)
+            .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "grandparent_lookup"))
             .await
             .ok();
+
+        // Fill in whatever external ids we can before any addon runs, so
+        // every addon in this batch sees the fuller id set rather than each
+        // doing its own partial, addon-specific resolution.
+        //
+        // Seasons and episodes already carry the TMDB identity needed by their
+        // metadata providers. Do not turn a metadata tree refresh into a
+        // per-child external-ID enrichment job; that remains available to
+        // explicit callers of `resolve_external_ids` when it is actually needed.
+        let resolves_external_ids =
+            !matches!(media.kind, db::MediaKind::Season | db::MediaKind::Episode);
+        if resolves_external_ids {
+            MediaResolveService::resolve_external_ids(media, ctx, false)
+                .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "resolve_external_ids"))
+                .await;
+        }
 
         let applicable = self
             .addons_for::<dyn MetaAddon>(media, &ctx.db, None)
             .await;
 
+        trace!(
+            target: "remux_server::metadata_refresh",
+            id = %media.id,
+            title = %media.title,
+            kind = %media.kind,
+            addons = %applicable.iter().map(|r| r.row.name.as_str()).collect::<Vec<_>>().join(", "),
+            "metadata refresh addons selected"
+        );
+
         if applicable.is_empty() {
             return Ok(());
         }
 
-        let results = futures::future::join_all(
+        // Cap on a single addon's `meta_fetch` call, below. Some addons
+        // (observed: AIO, proxying to a third-party `aiometadata` backend)
+        // hang up to their own ~30s upstream timeout under load; without
+        // this, one bad addon stalls the whole item even though the other
+        // addons in the same fan-out already finished.
+        let addon_fetch_timeout = config.addon_fetch_timeout();
+        let media_ref: &db::Media = media;
+        let results = async {
+        futures::future::join_all(
             applicable
                 .iter()
                 .map(|r| {
-                    r.meta
-                        .as_ref()
-                        .unwrap()
-                        .meta_fetch(media, ctx, config)
+                    let addon = r
+                        .row
+                        .name
+                        .clone();
+                    let span = tracing::debug_span!(target: "remux_server::metadata_refresh", "addon_meta_fetch", addon = %addon);
+                    async move {
+                        let meta_addon = r
+                            .meta
+                            .as_ref()
+                            .unwrap();
+                        // A shared upstream cooldown (see `SharedRateLimit`) that outlasts
+                        // our own timeout would otherwise consume the entire budget just
+                        // waiting for it to clear, dying before a request is ever sent —
+                        // indistinguishable from a genuinely hung addon, but really just
+                        // the rate limiter doing its job. Skip the attempt entirely rather
+                        // than let that masquerade as a failure.
+                        let cooldown = meta_addon
+                            .rate_limit_cooldown()
+                            .await;
+                        if cooldown >= addon_fetch_timeout {
+                            return Err(anyhow::Error::new(CooldownSkipped(cooldown)));
+                        }
+                        fetch_meta_with_retry(
+                            meta_addon.as_ref(),
+                            &addon,
+                            media_ref,
+                            ctx,
+                            config,
+                            addon_fetch_timeout,
+                        )
+                        .await
+                    }
+                    .instrument(span)
                 }),
         )
+        .await
+        }
+        .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "addon_meta_fetch_all", addons = applicable.len()))
         .await;
 
         // Accumulate all addon patches into a fresh empty object so the
@@ -2124,22 +2612,45 @@ impl AddonService {
         // untouched until the combined result is applied once at the end,
         // where `force_refresh` controls whether existing values are replaced.
         let mut combined: Option<db::Media> = None;
+        // Every addon answered, even if only to say it doesn't know the item.
+        let mut all_answered = true;
+        // At least one addon answered. When none did (every addon errored or
+        // was skipped), the refresh didn't happen and must not count as done.
+        let mut any_answered = false;
         for (r, result) in applicable
             .iter()
             .zip(results)
         {
             match result {
                 Ok(Some(patch)) => {
+                    any_answered = true;
                     let acc = combined.get_or_insert_with(db::Media::default);
                     apply_meta(acc, patch, false);
                 }
-                Ok(None) => {}
+                Ok(None) => any_answered = true,
+                // The addon simply doesn't know this item; not worth an error
+                // per item on every refresh.
+                Err(e) if is_not_found(&e) => {
+                    any_answered = true;
+                    debug!(addon = %r.row.name, error = %e, "meta addon has no entry")
+                }
+                Err(e) if e.is::<CooldownSkipped>() => {
+                    all_answered = false;
+                    debug!(addon = %r.row.name, error = %e, "meta addon skipped")
+                }
                 Err(e) => {
-                    error!(addon = %r.row.name, error = ?e, "meta addon error")
+                    all_answered = false;
+                    warn!(addon = %r.row.name, error = %e, "meta addon error")
                 }
             }
         }
         if let Some(combined) = combined {
+            // A forced refresh replaces everything, so what no addon returns
+            // any more goes too. Only when every addon answered: one that
+            // failed would otherwise lose its fields until the next refresh.
+            if force_refresh && all_answered {
+                clear_missing(media, &combined);
+            }
             apply_meta(media, combined, force_refresh);
         }
 
@@ -2147,15 +2658,18 @@ impl AddonService {
         // Calling it inside apply_meta would re-apply the prefix on every patch.
         apply_title_format(media);
 
-        // Recompute stable UUID once external IDs are resolved by meta enrichment.
-        // Season/Episode UUIDs are anchored to parent_id, not external IDs — skip them.
+        // External IDs resolved by meta enrichment may now match a row already
+        // in the DB under a different id (e.g. discovered via a different
+        // addon first) — adopt it rather than drifting into a duplicate.
+        // Season/Episode identity is anchored to parent_id, not external IDs —
+        // skip them.
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
-            let raw = media.media_id_raw();
-            if raw
-                .canonical()
-                .is_some()
+            if let Some(existing_id) =
+                db::Media::find_existing_id_by_ext(&ctx.db, media)
+                    .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "find_existing_id_by_ext"))
+                    .await
             {
-                media.id = uuid::Uuid::from(&raw);
+                media.id = existing_id;
             }
         }
         if media.kind == db::MediaKind::Person {
@@ -2170,7 +2684,11 @@ impl AddonService {
             }
         }
 
-        media.refreshed_at = Some(chrono::Utc::now().naive_utc());
+        // Left unset when no addon answered, so the item is picked up again on
+        // the next refresh instead of waiting out the backoff window.
+        if any_answered {
+            media.refreshed_at = Some(chrono::Utc::now().naive_utc());
+        }
 
         Ok(())
     }
@@ -2185,10 +2703,7 @@ impl AddonService {
         async_stream::stream! {
             let mut seen = std::collections::HashSet::new();
             seen.insert(root.id);
-            let root_title = root.title.clone();
-            let root_id = root.id;
             let mut queue = vec![root];
-            let mut total_yielded = 0usize;
 
             while let Some(node) = queue.pop() {
                 let applicable: Vec<Arc<dyn TreeAddon>> = svc
@@ -2240,7 +2755,6 @@ impl AddonService {
                                     if !is_leaf {
                                         queue.push(child.clone());
                                     }
-                                    total_yielded += 1;
                                     yield child;
                                 }
                             }
@@ -2257,51 +2771,91 @@ impl AddonService {
         }
     }
 
+    /// Processes each item's metadata/tree and upserts it, returning the map of
+    /// `original_id -> final_id` for every item that was passed in.
+    ///
+    /// The two ids differ whenever `process_meta_item_inner` adopts an existing
+    /// row's UUID via `find_existing_id_by_ext` (dedup by external ID) instead of
+    /// writing under the caller-computed id. Callers that recorded anything keyed
+    /// on the pre-call id (catalog membership rows, stale-member diffs, etc.) MUST
+    /// remap through this before using it — the row was upserted under `final_id`,
+    /// not `original_id`.
+    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(items = media.len(), force_refresh))]
     pub async fn process_meta_batch(
         &self,
         media: Vec<db::Media>,
         ctx: &AppContext,
         force_refresh: bool,
         on_item_done: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<()> {
+    ) -> Result<HashMap<Uuid, Uuid>> {
         use futures::StreamExt;
 
         let config = db::Settings::get_config_or_default(&ctx.db).await;
-        let concurrency = config.meta_concurrency as usize;
+        // Clamp before casting: a persisted/API-set 0 or negative value would
+        // otherwise stall `buffer_unordered` (0) or wrap around to near
+        // `usize::MAX` (negative), not just fail to throttle.
+        let concurrency = config
+            .meta_concurrency
+            .max(1) as usize;
+        trace!(
+            target: "remux_server::metadata_refresh",
+            items = media.len(),
+            force_refresh,
+            concurrency,
+            "processing metadata batch"
+        );
         let config = Arc::new(config);
+        // Shared across this whole batch — top-level items, and every season/
+        // episode any of them refreshes — so nested fan-out inside a single
+        // item's own tree walk can't multiply past this budget. See
+        // `process_meta_item_inner` for where seasons/episodes acquire from it.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
 
         let svc = self.clone();
         let ctx_owned = ctx.clone();
 
-        futures::stream::iter(media)
-            .map(move |m| {
-                let svc = svc.clone();
-                let ctx = ctx_owned.clone();
-                let cfg = Arc::clone(&config);
-                async move {
-                    svc.process_meta_item(m, ctx, force_refresh, cfg)
-                        .await
-                }
-            })
-            .buffer_unordered(concurrency)
-            .for_each(move |_| {
-                if let Some(ref f) = on_item_done {
-                    f();
-                }
-                async {}
-            })
-            .await;
+        let mut stream = std::pin::pin!(
+            futures::stream::iter(media)
+                .map(move |m| {
+                    let svc = svc.clone();
+                    let ctx = ctx_owned.clone();
+                    let cfg = Arc::clone(&config);
+                    let sem = Arc::clone(&semaphore);
+                    let original_id = m.id;
+                    async move {
+                        let final_id = svc
+                            .process_meta_item(m, ctx, force_refresh, cfg, sem)
+                            .await;
+                        (original_id, final_id)
+                    }
+                })
+                .buffer_unordered(concurrency)
+        );
 
-        Ok(())
+        let mut id_map = HashMap::new();
+        while let Some((original_id, final_id)) = stream
+            .next()
+            .await
+        {
+            if let Some(ref f) = on_item_done {
+                f();
+            }
+            id_map.insert(original_id, final_id);
+        }
+
+        Ok(id_map)
     }
 
     /// Fetch the direct children of `node` from the first applicable tree addon.
     /// Returns an empty vec if no addon supports this node or none return children.
+    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(node_id = %node.id, node_kind = %node.kind))]
     async fn get_direct_children(
         &self,
         node: &db::Media,
         ctx: &AppContext,
+        config: &api::ServerConfiguration,
     ) -> Vec<db::Media> {
+        let fetch_timeout = config.addon_fetch_timeout();
         let applicable: Vec<Arc<dyn TreeAddon>> = self
             .inner
             .load()
@@ -2340,13 +2894,37 @@ impl AddonService {
             .collect();
 
         for addon in &applicable {
-            match addon
-                .get_children(node, ctx)
-                .await
-            {
-                Ok(Some(children)) if !children.is_empty() => return children,
+            let cooldown = addon
+                .rate_limit_cooldown()
+                .await;
+            if cooldown >= fetch_timeout {
+                debug!(
+                    id = %node.id,
+                    cooldown = ?cooldown,
+                    "skipping tree fetch: shared rate limit cooldown exceeds timeout"
+                );
+                continue;
+            }
+            let result = tokio::time::timeout(
+                fetch_timeout,
+                addon
+                    .get_children(node, ctx)
+                    .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "addon_get_children")),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow!(
+                    "addon get_children timed out after {:?}",
+                    fetch_timeout
+                ))
+            });
+            match result {
+                Ok(Some(children)) if !children.is_empty() => {
+                    debug!(children = children.len(), "get_direct_children fetched");
+                    return children;
+                }
                 Ok(_) => continue,
-                Err(e) => debug!(id = %node.id, error = %e, "get_children failed"),
+                Err(e) => debug!(error = %e, "get_children failed"),
             }
         }
         vec![]
@@ -2355,13 +2933,19 @@ impl AddonService {
     /// Load a map of `(kind_str, idx) → existing_uuid` for all direct children
     /// of `parent_id` that have a non-null idx. Used to adopt existing UUIDs
     /// for children arriving with a different computed UUID.
+    /// Maps `(kind, idx)` -> `(id, refreshed_at)` for existing children of `parent_id`.
+    /// Callers must adopt *both* fields when re-matching a freshly-parsed child from
+    /// an addon to an existing row — the addon has no concept of `refreshed_at`, so a
+    /// child that only adopts `id` always looks unrefreshed to `child_refresh_force`,
+    /// forcing every episode to be refetched on every single pass.
     async fn child_uuid_map(
         &self,
         db: &sqlx::SqlitePool,
         parent_id: Uuid,
-    ) -> std::collections::HashMap<(String, i64), Uuid> {
-        sqlx::query_as::<_, (String, Option<i64>, Uuid)>(
-            "SELECT CAST(kind AS TEXT), idx, id FROM media WHERE parent_id = ? AND idx IS NOT NULL",
+    ) -> std::collections::HashMap<(String, i64), (Uuid, Option<chrono::NaiveDateTime>)>
+    {
+        sqlx::query_as::<_, (String, Option<i64>, Uuid, Option<chrono::NaiveDateTime>)>(
+            "SELECT CAST(kind AS TEXT), idx, id, refreshed_at FROM media WHERE parent_id = ? AND idx IS NOT NULL",
         )
         .bind(parent_id)
         .fetch_all(db)
@@ -2369,31 +2953,73 @@ impl AddonService {
         .inspect_err(|e| error!(parent_id = %parent_id, error = %e, "child_uuid_map query failed"))
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(k, idx, id)| idx.map(|i| ((k, i), id)))
+        .filter_map(|(k, idx, id, refreshed_at)| idx.map(|i| ((k, i), (id, refreshed_at))))
         .collect()
     }
 
     pub(crate) async fn process_meta_item(
         &self,
+        media: db::Media,
+        ctx: AppContext,
+        force_refresh: bool,
+        config: Arc<api::ServerConfiguration>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+    ) -> Uuid {
+        self.process_meta_item_inner(media, ctx, force_refresh, config, semaphore)
+            .await
+    }
+
+    /// Total elapsed here (via span close) covers the whole tree walk for one
+    /// root item — root refresh plus every child/grandchild — see the
+    /// `children_refresh`/`children_upsert`/`grandchildren`/
+    /// `grandchildren_refresh`/`grandchildren_upsert` spans below for the
+    /// breakdown.
+    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(id = %media.id, title = %media.title, kind = %media.kind, force_refresh))]
+    async fn process_meta_item_inner(
+        &self,
         mut media: db::Media,
         ctx: AppContext,
         force_refresh: bool,
         config: Arc<api::ServerConfiguration>,
+        semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Uuid {
+        use futures::StreamExt;
+
+        // Bounds how many season/episode tasks are polled concurrently within
+        // this one item's own tree walk; actual network concurrency is capped
+        // by `semaphore` regardless, so this only needs to be "large enough
+        // to not artificially serialize" — reusing the same configured value
+        // keeps it consistent with the outer batch's own concurrency knob.
+        let concurrency = config
+            .meta_concurrency
+            .max(1) as usize;
+
         let original_id = media.id;
 
-        if let Err(e) = self
-            .refresh_meta(&mut media, &ctx, force_refresh, &config)
-            .await
-        {
+        let root_refresh_result = {
+            let _permit = semaphore
+                .acquire()
+                .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "root_permit_wait"))
+                .await
+                .expect("semaphore is never closed");
+            self.refresh_meta(&mut media, &ctx, force_refresh, &config)
+                .await
+        };
+        if let Err(e) = root_refresh_result {
             warn!(id = %media.id, error = %e, "failed to refresh metadata, keeping as-is");
             if let Err(e) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
                 error!(id = %media.id, error = %e, "failed to upsert media");
             } else {
                 save_pending_relations(&ctx, &[media.clone()]).await;
                 save_pending_tags(&ctx, &[media.clone()]).await;
-                save_pending_popularity(&ctx, &[media.clone()]).await;
             }
+            // Evict per-series caches/failure markers here too, not just on
+            // the success paths below — `medias_cache` and `failed` are
+            // scoped to the addon's own lifetime, not one refresh run, so a
+            // series that hits this path and never reaches the eviction call
+            // stays cached (or permanently blacklisted) across every future
+            // refresh until the server restarts.
+            self.notify_series_done(&media);
             return media.id;
         }
 
@@ -2433,7 +3059,80 @@ impl AddonService {
                 root_was_remapped = true;
             }
         }
+        // Upsert root. Images are held back and attached separately below:
+        // `Media::upsert` inserts `media_images` rows keyed on the item's own
+        // `id` in the *same* transaction as the root row's insert, but a
+        // per-kind external-id unique index violation (see the migration
+        // that added them) can redirect that root insert onto a different
+        // existing row via `ON CONFLICT DO UPDATE` — leaving an images
+        // insert keyed on an id that was never actually written, which
+        // fails the deferred `media_images.media_id` foreign key. Inserting
+        // images after the id below is confirmed avoids that entirely.
+        let pending_images = std::mem::take(&mut media.images);
+        if let Err(e) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
+            // A unique-index violation here (rather than a plain PK conflict)
+            // means one of `media`'s external IDs is already owned by a
+            // *different* row than the one we just adopted — the ambiguous-
+            // match resolver can only redirect onto one row, so a second,
+            // disjoint match is left dangling. Merge that row into ours and
+            // retry once instead of failing identically on every future
+            // refresh.
+            let is_unique_violation = matches!(
+                e.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::Database(db_err)) if db_err.is_unique_violation()
+            );
+            let merged = is_unique_violation
+                && db::Media::merge_conflicting_duplicate(&ctx.db, &media).await;
+            if !merged {
+                error!(id = %media.id, error = %e, "failed to upsert root media");
+                self.notify_series_done(&media);
+                return media.id;
+            }
+            if let Err(e2) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
+                error!(id = %media.id, error = %e2,
+                    "failed to upsert root media after duplicate merge");
+                self.notify_series_done(&media);
+                return media.id;
+            }
+        }
+
+        // The upsert above may have silently landed on a different row than
+        // `media.id`: `Media::upsert`'s `ON CONFLICT DO UPDATE` has no
+        // conflict target, so SQLite fires it for ANY unique index
+        // violation, not just the primary key — including the per-kind
+        // external-id unique indexes. If another concurrent task committed
+        // a row under a different id with the same external id between our
+        // dedup check above and this upsert, our own insert gets silently
+        // redirected onto that row instead of failing or creating a
+        // duplicate. Re-check now (authoritative, since our own write just
+        // committed) and correct our bookkeeping before anything downstream
+        // (season/episode trees, catalog relations) keys off the wrong id.
+        if let Some(existing_id) =
+            db::Media::find_existing_id_by_ext(&ctx.db, &media).await
+        {
+            if existing_id != media.id {
+                if let Err(e) = db::Media::cascade_update_parent_refs(
+                    &ctx.db,
+                    media.id,
+                    existing_id,
+                )
+                .await
+                {
+                    warn!(old = %media.id, new = %existing_id, error = %e,
+                        "cascade_update_parent_refs failed after post-upsert id correction");
+                }
+                media.id = existing_id;
+                root_was_remapped = true;
+            }
+        }
         let actual_root_id = media.id;
+
+        if !pending_images.is_empty() {
+            media.images = pending_images;
+            if let Err(e) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
+                warn!(id = %actual_root_id, error = %e, "failed to attach images to root media");
+            }
+        }
 
         // Build in-memory grandparent stub so children's refresh_meta calls can read
         // the series TMDB/IMDB ID and genres without hitting the DB.
@@ -2458,6 +3157,12 @@ impl AddonService {
             }
             gp
         };
+        // Shared as one Arc, not deep-cloned per child: every level-1 and
+        // level-2 child below gets its own `.grandparent`, and cloning a
+        // `Media` (including any embedded genre relations) into each of
+        // potentially thousands of children is exactly what made large-tree
+        // refreshes memory-heavy.
+        let gp_stub = Arc::new(gp_stub);
 
         // Upsert root.
         if let Err(e) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
@@ -2466,13 +3171,13 @@ impl AddonService {
         }
         save_pending_relations(&ctx, &[media.clone()]).await;
         save_pending_tags(&ctx, &[media.clone()]).await;
-        save_pending_popularity(&ctx, &[media.clone()]).await;
 
         let is_continuing = series_is_active(&media.status);
 
-        // Level 1: direct children (Seasons, Albums, etc.)
+        // Level 1: direct children (Seasons, Albums, etc.) — see
+        // `get_direct_children`'s own span for fetch timing.
         let raw_level1 = self
-            .get_direct_children(&media, &ctx)
+            .get_direct_children(&media, &ctx, &config)
             .await;
         if raw_level1.is_empty() {
             self.notify_series_done(&media);
@@ -2486,73 +3191,124 @@ impl AddonService {
             .child_uuid_map(&ctx.db, actual_root_id)
             .await;
 
-        // Load ALL grandchild UUIDs in one query keyed by (parent_id, kind, idx).
-        // Avoids one query per season (O(n_seasons) → O(1) queries).
-        let existing_l2: std::collections::HashMap<(Uuid, String, i64), Uuid> =
-            sqlx::query_as::<_, (Uuid, String, Option<i64>, Uuid)>(
-                "SELECT parent_id, CAST(kind AS TEXT), idx, id
-                 FROM media WHERE grandparent_id = ? AND idx IS NOT NULL",
-            )
-            .bind(actual_root_id)
-            .fetch_all(&ctx.db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(pid, k, idx, id)| idx.map(|i| ((pid, k, i), id)))
-            .collect();
+        // Load ALL grandchild UUIDs (and refreshed_at) in one query keyed by
+        // (parent_id, kind, idx). Avoids one query per season (O(n_seasons) → O(1)
+        // queries). refreshed_at must travel with the id — see child_uuid_map's
+        // doc comment for why leaving it behind defeats child_refresh_force.
+        let existing_l2: std::collections::HashMap<
+            (Uuid, String, i64),
+            (
+                Uuid,
+                Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
+            ),
+        > = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                Option<i64>,
+                Uuid,
+                Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
+            ),
+        >(
+            "SELECT parent_id, CAST(kind AS TEXT), idx, id, refreshed_at, digital_released_at
+             FROM media WHERE grandparent_id = ? AND idx IS NOT NULL",
+        )
+        .bind(actual_root_id)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(pid, k, idx, id, refreshed_at, digital)| {
+            idx.map(|i| ((pid, k, i), (id, refreshed_at, digital)))
+        })
+        .collect();
 
-        let mut level1: Vec<db::Media> = Vec::with_capacity(raw_level1.len());
-        for mut child in raw_level1 {
-            child.parent_id = Some(actual_root_id);
-            child.grandparent = Some(Box::new(gp_stub.clone()));
+        // Seasons/albums fan out concurrently — each one's own `refresh_meta`
+        // still throttles through `semaphore` (shared for the whole batch),
+        // so this can't multiply past the configured budget the way an
+        // independent per-level concurrency cap would.
+        let level1: Vec<db::Media> = async {
+        futures::stream::iter(raw_level1)
+            .map(|mut child| {
+                let svc = self.clone();
+                let ctx = ctx.clone();
+                let config = Arc::clone(&config);
+                let semaphore = Arc::clone(&semaphore);
+                let gp_stub = gp_stub.clone();
+                let existing_l1 = &existing_l1;
+                async move {
+                    child.parent_id = Some(actual_root_id);
+                    child.grandparent = Some(gp_stub);
 
-            // Adopt the existing DB UUID for this (kind, idx) position if found.
-            // The new child UUID may differ from what's stored (due to UUID scheme changes
-            // or root remapping) — adopting the stored UUID avoids duplicate rows and
-            // keeps grandchild parent_id references intact.
-            if let Some(idx) = child.idx {
-                let key = (
-                    child
-                        .kind
-                        .to_string(),
-                    idx,
-                );
-                if let Some(&existing_id) = existing_l1.get(&key) {
-                    if existing_id != child.id {
-                        // When the root was remapped, cascade any references to the new
-                        // child UUID (which was never in the DB) before adopting.
-                        if root_was_remapped {
-                            if let Err(e) = db::Media::cascade_update_parent_refs(
-                                &ctx.db,
-                                child.id,
-                                existing_id,
-                            )
-                            .await
-                            {
-                                warn!(old = %child.id, new = %existing_id, error = %e,
-                                    "cascade for level-1 child failed");
+                    // Adopt the existing DB UUID (and refreshed_at) for this (kind, idx)
+                    // position if found. The new child UUID may differ from what's stored
+                    // (due to UUID scheme changes or root remapping) — adopting the stored
+                    // UUID avoids duplicate rows and keeps grandchild parent_id references
+                    // intact. `refreshed_at` must also be adopted: this `child` was just
+                    // freshly parsed from the addon's raw response, which has no concept
+                    // of it, so leaving it unset makes `child_refresh_force` below treat
+                    // an already-refreshed child as brand new every single pass.
+                    if let Some(idx) = child.idx {
+                        let key = (
+                            child
+                                .kind
+                                .to_string(),
+                            idx,
+                        );
+                        if let Some(&(existing_id, existing_refreshed_at)) =
+                            existing_l1.get(&key)
+                        {
+                            child.refreshed_at = existing_refreshed_at;
+                            if existing_id != child.id {
+                                // When the root was remapped, cascade any references to the new
+                                // child UUID (which was never in the DB) before adopting.
+                                if root_was_remapped {
+                                    if let Err(e) = db::Media::cascade_update_parent_refs(
+                                        &ctx.db,
+                                        child.id,
+                                        existing_id,
+                                    )
+                                    .await
+                                    {
+                                        warn!(old = %child.id, new = %existing_id, error = %e,
+                                            "cascade for child failed");
+                                    }
+                                }
+                                child.id = existing_id;
                             }
                         }
-                        child.id = existing_id;
                     }
-                }
-            }
 
-            let in_active_window = is_continuing
-                && matches!(child.kind, db::MediaKind::Episode)
-                && episode_in_active_window(&child);
-            if let Some(effective_force) =
-                child_refresh_force(force_refresh, in_active_window, &child)
-            {
-                if let Err(e) = self
-                    .refresh_meta(&mut child, &ctx, effective_force, &config)
-                    .await
-                {
-                    warn!(id = %child.id, error = %e, "failed to refresh level-1 child meta");
+                    let in_active_window = is_continuing
+                        && matches!(child.kind, db::MediaKind::Episode)
+                        && episode_in_active_window(&child);
+                    if let Some(effective_force) =
+                        child_refresh_force(force_refresh, in_active_window, &child)
+                    {
+                        let _permit = semaphore
+                            .acquire()
+                            .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "permit_wait"))
+                            .await
+                            .expect("semaphore is never closed");
+                        if let Err(e) = svc
+                            .refresh_meta(&mut child, &ctx, effective_force, &config)
+                            .await
+                        {
+                            warn!(id = %child.id, error = %e, "failed to refresh child meta");
+                        }
+                    }
+                    child
                 }
-            }
-            level1.push(child);
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await
         }
+        .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "children_refresh"))
+        .await;
 
         let mut level1_ok: Vec<&db::Media> = Vec::with_capacity(level1.len());
         for chunk in level1.chunks(db::CHUNK_SIZE) {
@@ -2614,12 +3370,167 @@ impl AddonService {
 
             for chunk in level2.chunks(db::CHUNK_SIZE) {
                 if let Err(e) = db::Media::upsert(&ctx.db, chunk).await {
-                    error!(error = %e, "failed to upsert level-2 children");
+                    error!(error = %e, "failed to upsert children");
                 } else {
                     save_pending_relations(&ctx, chunk).await;
                     save_pending_tags(&ctx, chunk).await;
-                    save_pending_popularity(&ctx, chunk).await;
+                    level1_ok.extend(chunk);
                 }
+            }
+        }
+        .instrument(tracing::debug_span!(
+            target: "remux_server::metadata_refresh",
+            "children_upsert",
+            children = level1.len()
+        ))
+        .await;
+
+        // Level 2: grandchildren (Episodes, Tracks, etc.) — one fetch+upsert
+        // per level-1 child. Only process children whose level-1 upsert
+        // succeeded to avoid orphaned rows. Different seasons' episode
+        // batches fan out concurrently for the same reason level 1 does;
+        // `semaphore` still bounds the real cost regardless.
+        //
+        // Each season's fetch/refresh/write are already their own spans
+        // (`get_direct_children`, `refresh_meta`, `level2_write` below) —
+        // `level2_season` just gives them a common per-season parent so a
+        // trace viewer groups one season's work together.
+        let written_episodes = std::sync::Mutex::new(Vec::<db::Media>::new());
+        futures::stream::iter(level1_ok)
+            .for_each_concurrent(concurrency, |child| {
+                let svc = self.clone();
+                let ctx = ctx.clone();
+                let config = Arc::clone(&config);
+                let semaphore = Arc::clone(&semaphore);
+                let gp_stub = gp_stub.clone();
+                let existing_l2 = &existing_l2;
+                let written_episodes = &written_episodes;
+                async move {
+                    // Created here (first poll), not synchronously in the
+                    // `for_each_concurrent` closure — a season stuck waiting
+                    // for a concurrency slot before this future's first poll
+                    // must not have that queue time counted as if it were
+                    // this span's own idle time.
+                    let child_span = tracing::debug_span!(target: "remux_server::metadata_refresh", "grandchildren", child_id = %child.id);
+                    async move {
+                    let actual_child_id = child.id;
+                    let raw_level2 = svc
+                        .get_direct_children(child, &ctx, &config)
+                        .await;
+                    if raw_level2.is_empty() {
+                        return;
+                    }
+
+                    let episode_count = raw_level2.len();
+                    let mut level2: Vec<db::Media> = Vec::with_capacity(episode_count);
+                    async {
+                    for mut gc in raw_level2 {
+                        gc.parent_id = Some(actual_child_id);
+                        gc.grandparent_id = Some(actual_root_id);
+                        gc.grandparent = Some(gp_stub.clone());
+
+                        // Adopt existing UUID + refreshed_at from the pre-loaded grandchild
+                        // map. `gc` is freshly parsed from the addon's raw response, which
+                        // has no concept of refreshed_at — without adopting it here too,
+                        // child_refresh_force below always treats this episode as never
+                        // refreshed, refetching it on every single pass.
+                        let mut stored_digital = None;
+                        if let Some(idx) = gc.idx {
+                            let key = (
+                                actual_child_id,
+                                gc.kind
+                                    .to_string(),
+                                idx,
+                            );
+                            if let Some(&(
+                                existing_id,
+                                existing_refreshed_at,
+                                existing_digital,
+                            )) = existing_l2.get(&key)
+                            {
+                                gc.id = existing_id;
+                                gc.refreshed_at = existing_refreshed_at;
+                                stored_digital = existing_digital;
+                            }
+                        }
+
+                        let in_active_window = is_continuing
+                            && matches!(gc.kind, db::MediaKind::Episode)
+                            && episode_in_active_window_with(&gc, stored_digital);
+                        if let Some(effective_force) =
+                            child_refresh_force(force_refresh, in_active_window, &gc)
+                        {
+                            let _permit = semaphore
+                                .acquire()
+                                .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "permit_wait"))
+                                .await
+                                .expect("semaphore is never closed");
+                            if let Err(e) = svc
+                                .refresh_meta(&mut gc, &ctx, effective_force, &config)
+                                .await
+                            {
+                                warn!(id = %gc.id, error = %e, "failed to refresh grandchild meta");
+                            }
+                        }
+                        level2.push(gc);
+                    }
+                    }
+                    .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "grandchildren_refresh", grandchildren = episode_count))
+                    .await;
+
+                    async {
+                        for chunk in level2.chunks(db::CHUNK_SIZE) {
+                            if let Err(e) = db::Media::upsert(&ctx.db, chunk).await {
+                                error!(error = %e, "failed to upsert grandchildren");
+                            } else {
+                                written_episodes
+                                    .lock()
+                                    .expect("written episodes lock")
+                                    .extend(
+                                        chunk
+                                            .iter()
+                                            .filter(|gc| gc.kind == db::MediaKind::Episode)
+                                            .map(|gc| db::Media {
+                                                id: gc.id,
+                                                kind: db::MediaKind::Episode,
+                                                idx: gc.idx,
+                                                parent_idx: gc.parent_idx,
+                                                external_ids: gc.external_ids.clone(),
+                                                ..Default::default()
+                                            }),
+                                    );
+                                db::UserMediaState::remap_orphaned_for(&ctx.db, chunk).await;
+                                save_pending_relations(&ctx, chunk).await;
+                                save_pending_tags(&ctx, chunk).await;
+                            }
+                        }
+                    }
+                    .instrument(tracing::debug_span!(target: "remux_server::metadata_refresh", "grandchildren_upsert", grandchildren = level2.len()))
+                    .await;
+                    }
+                    .instrument(child_span)
+                    .await
+                }
+            })
+            .await;
+
+        let written_episodes = written_episodes
+            .into_inner()
+            .expect("written episodes lock");
+        match db::Media::remove_renumbered_episodes(
+            &ctx.db,
+            actual_root_id,
+            &media.external_ids,
+            &written_episodes,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(removed) => {
+                info!(id = %actual_root_id, removed, "removed renumbered episodes")
+            }
+            Err(e) => {
+                warn!(id = %actual_root_id, error = %e, "failed to remove renumbered episodes")
             }
         }
 
@@ -2644,6 +3555,8 @@ impl AddonService {
         }
     }
 
+    /// Search results in the server language, with their titles in
+    /// `language` when the addons have them, by result id.
     pub async fn search(
         &self,
         kind: &db::MediaKind,
@@ -2651,15 +3564,103 @@ impl AddonService {
         limit: usize,
         ctx: &AppContext,
         user_id: Option<Uuid>,
-    ) -> Result<Vec<db::Media>> {
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
+        let addons = self
+            .search_addons(kind, ctx, user_id)
+            .await;
+
+        // Ask every eligible addon concurrently and merge, so an empty answer
+        // (Stremio addons always answer) can't hide the others' results.
+        // Every addon gets the full configured timeout, even once others have
+        // answered, so which results show up doesn't depend on timing races.
+        let config = db::Settings::get_config_or_default(&ctx.db).await;
+        let addon_fetch_timeout = config.addon_fetch_timeout();
+        let mut searches = Vec::with_capacity(addons.len());
+        for r in &addons {
+            if let Some(search) = &r.search
+                && search
+                    .search_supports(kind)
+                    .await
+            {
+                searches.push((r, search));
+            }
+        }
+        // `join_all` keeps priority order; on a duplicate the higher-priority
+        // copy's data wins below.
+        let per_addon: Vec<(Vec<db::Media>, HashMap<Uuid, String>)> = futures::future::join_all(
+            searches
+                .iter()
+                .map(|(r, search)| async move {
+                    let answer = tokio::time::timeout(
+                        addon_fetch_timeout,
+                        search.search(kind, query, limit, ctx),
+                    );
+                    let titles = async {
+                        match language {
+                            Some(language) => {
+                                search
+                                    .search_titles_in(kind, query, ctx, language)
+                                    .await
+                            }
+                            None => HashMap::new(),
+                        }
+                    };
+                    let (answer, titles) = with_grace(answer, titles).await;
+                    let results = match answer {
+                        Ok(Ok(results)) => results.unwrap_or_default(),
+                        Ok(Err(e)) => {
+                            warn!(addon = %r.row.name, error = %e, "search addon error");
+                            vec![]
+                        }
+                        Err(_) => {
+                            warn!(addon = %r.row.name, "search addon timed out");
+                            vec![]
+                        }
+                    };
+                    (results, titles)
+                }),
+        )
+        .await;
+        let mut translated: HashMap<Uuid, String> = HashMap::new();
+        let per_addon: Vec<Vec<db::Media>> = per_addon
+            .into_iter()
+            .map(|(results, titles)| {
+                for (id, title) in titles {
+                    translated
+                        .entry(id)
+                        .or_insert(title);
+                }
+                results
+            })
+            .collect();
+        // Dedupe before truncating, so duplicates don't eat into the limit.
+        let mut merged = merge_remote_results(ctx, per_addon).await;
+        merged.truncate(limit);
+        stash_remote_stubs(ctx, &merged);
+        translated.retain(|id, _| {
+            merged
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        Ok((merged, translated))
+    }
+
+    /// The search-capable addons for `kind` that `user_id` may use, in
+    /// priority order.
+    async fn search_addons(
+        &self,
+        kind: &db::MediaKind,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> Vec<AddonRuntime> {
         let override_ids = match user_id {
             Some(uid) => addon::user_addon_override(&ctx.db, uid)
                 .await
                 .unwrap_or(None),
             None => None,
         };
-        let addons: Vec<AddonRuntime> = self
-            .inner
+        self.inner
             .load()
             .iter()
             .filter(|r| {
@@ -2672,43 +3673,91 @@ impl AddonService {
                     && user_scoped(r, override_ids.as_deref())
             })
             .cloned()
-            .collect();
+            .collect()
+    }
 
-        for r in addons {
-            if !r
-                .search
-                .as_ref()
-                .unwrap()
-                .search_supports(kind)
-                .await
-            {
-                continue;
-            }
-            match r
-                .search
-                .as_ref()
-                .unwrap()
-                .search(kind, query, limit, ctx)
-                .await
-            {
-                Ok(Some(results)) => {
-                    for m in &results {
-                        ctx.store
-                            .save(
-                                m.id.to_string(),
-                                m.clone(),
-                                Duration::from_secs(3600),
-                            );
-                    }
-                    return Ok(results);
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!(addon = %r.row.name, error = %e, "search addon error")
-                }
-            }
+    /// The titles `person` is credited on that aren't stored yet, as remote
+    /// stubs. The caller stashes the ones it lists (`stash_remote_stubs`), so
+    /// opening one imports it, the same as a remote search result.
+    /// Also returns their titles in `language` where they differ. Asks the
+    /// person addons the user may search with; nothing is fetched for anyone
+    /// who isn't opening a person page.
+    pub async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
+        let addons = self
+            .search_addons(&db::MediaKind::Person, ctx, user_id)
+            .await;
+        if addons.is_empty() {
+            return Default::default();
         }
-        Ok(vec![])
+        let timeout = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .addon_fetch_timeout();
+        let per_addon = futures::future::join_all(
+            addons
+                .iter()
+                .filter_map(|r| {
+                    r.search
+                        .as_ref()
+                        .map(|s| (r, s))
+                })
+                .map(|(r, search)| async move {
+                    match tokio::time::timeout(
+                        timeout,
+                        search.person_credits(person, ctx, language),
+                    )
+                    .await
+                    {
+                        Ok(Ok(credits)) => credits,
+                        Ok(Err(e)) => {
+                            warn!(addon = %r.row.name, error = %e, "person credits error");
+                            Default::default()
+                        }
+                        Err(_) => {
+                            warn!(addon = %r.row.name, "person credits timed out");
+                            Default::default()
+                        }
+                    }
+                }),
+        )
+        .await;
+        let mut translated: HashMap<Uuid, String> = HashMap::new();
+        let per_addon: Vec<Vec<db::Media>> = per_addon
+            .into_iter()
+            .map(|(credits, titles)| {
+                for (id, title) in titles {
+                    translated
+                        .entry(id)
+                        .or_insert(title);
+                }
+                credits
+            })
+            .collect();
+        let mut credits = merge_remote_results(ctx, per_addon).await;
+        // A stored title is already listed from the library.
+        let ids: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let stored: std::collections::HashSet<Uuid> =
+            db::Media::get_by_ids(&ctx.db, &ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+        credits.retain(|m| !stored.contains(&m.id));
+        translated.retain(|id, _| {
+            credits
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        (credits, translated)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
@@ -2716,6 +3765,7 @@ impl AddonService {
         &self,
         media: &db::Media,
         ctx: &AppContext,
+        options: ImageFetchOptions,
     ) -> Result<Vec<crate::api::RemoteImageInfo>> {
         let addons = self
             .addons_for::<dyn MetaAddon>(media, &ctx.db, None)
@@ -2727,7 +3777,7 @@ impl AddonService {
                 .meta
                 .as_ref()
                 .unwrap()
-                .images_fetch(media, ctx)
+                .images_fetch(media, ctx, options.clone())
                 .await
             {
                 Ok(images) => out.extend(images),
@@ -2739,6 +3789,14 @@ impl AddonService {
         Ok(out)
     }
 
+    /// Subtitle addon calls are slow network round-trips with no coalescing
+    /// of their own (unlike `refresh_streams`' TTL + `STREAM_LOCKS`), so an
+    /// Items detail fetch racing a PlaybackInfo call for the same item used
+    /// to each pay the full addon fetch independently and concurrently.
+    /// Cache the result briefly and serialize concurrent callers the same way.
+    /// `query` asks addons for subtitles made for one release; the default
+    /// query asks for the title's generic list. Each distinct query is cached
+    /// on its own.
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
     pub async fn fetch_subtitles(
         &self,
@@ -2748,27 +3806,44 @@ impl AddonService {
         user_id: Option<Uuid>,
     ) -> Vec<SubtitleInfo> {
         let addons = self
-            .addons_for::<dyn SubtitleAddon>(media, db, user_id)
+            .addons_for::<dyn SubtitleAddon>(media, &ctx.db, user_id)
             .await;
 
         debug!(count = addons.len(), "subtitle addons matched");
         let instant = Instant::now();
+        // Addons are queried concurrently so the slowest one sets the wait
+        // instead of the sum, and each is capped so one hung addon can't
+        // stall playback. Results keep addon order.
+        let media_ref: &db::Media = media;
+        let fetched = futures::future::join_all(
+            addons
+                .iter()
+                .map(|r| async move {
+                    debug!(addon = %r.row.name, "fetching subtitles from addon");
+                    let result = tokio::time::timeout(
+                        SUBTITLE_ADDON_TIMEOUT,
+                        r.subtitle
+                            .as_ref()
+                            .unwrap()
+                            .subtitle_fetch(media_ref, query, &ctx.db),
+                    )
+                    .await;
+                    (r, result)
+                }),
+        )
+        .await;
         let mut subs = vec![];
-        for r in &addons {
-            debug!(addon = %r.row.name, "fetching subtitles from addon");
-            match r
-                .subtitle
-                .as_ref()
-                .unwrap()
-                .subtitle_fetch(media, db)
-                .await
-            {
-                Ok(s) => {
+        for (r, result) in fetched {
+            match result {
+                Ok(Ok(s)) => {
                     debug!(addon = %r.row.name, count = s.len(), "subtitle addon returned results");
                     subs.extend(s);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!(addon = %r.row.name, error = %e, "subtitle addon failed")
+                }
+                Err(_) => {
+                    warn!(addon = %r.row.name, timeout = ?SUBTITLE_ADDON_TIMEOUT, "subtitle addon timed out")
                 }
             }
         }
@@ -2776,6 +3851,73 @@ impl AddonService {
             debug!(subs = subs.len(), addons = addons.len(), elapsed = ?instant.elapsed(), "subtitles fetched");
         } else {
             info!(subs = subs.len(), addons = addons.len(), elapsed = ?instant.elapsed(), "subtitles fetched");
+        }
+        // An addon skipped while its manifest is unreachable would be missing
+        // from this result until the cache expires, even once it recovers.
+        let mut skipped_unreachable = false;
+        for r in self
+            .inner
+            .load()
+            .iter()
+            .filter(|r| {
+                r.caps
+                    .manifest_unreachable
+                    && r.row
+                        .resources
+                        .contains(&ResourceType::Subtitles)
+            })
+        {
+            if r.live_id_prefixes(&ResourceType::Subtitles)
+                .await
+                .is_err()
+            {
+                skipped_unreachable = true;
+                break;
+            }
+        }
+        if !skipped_unreachable {
+            ctx.store
+                .save(cache_key, subs.clone(), SUBTITLES_TTL);
+        }
+        subs
+    }
+
+    /// The subtitle files next to the library's videos of `media`: only the
+    /// local addons, read fresh from the database, so cheap enough for an
+    /// item listing and the same in every response that numbers them.
+    pub async fn fetch_local_subtitles(
+        &self,
+        media: &mut db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> Vec<SubtitleInfo> {
+        if media.kind == db::MediaKind::Episode {
+            media
+                .grandparent(&ctx.db)
+                .await
+                .ok();
+        }
+        let addons = self
+            .addons_for::<dyn SubtitleAddon>(media, &ctx.db, user_id)
+            .await;
+        let mut subs = vec![];
+        for r in &addons {
+            let Some(addon) = r
+                .subtitle
+                .as_ref()
+                .filter(|a| a.is_local())
+            else {
+                continue;
+            };
+            match addon
+                .subtitle_fetch(media, &SubtitleQuery::default(), &ctx.db)
+                .await
+            {
+                Ok(s) => subs.extend(s),
+                Err(e) => {
+                    warn!(addon = %r.row.name, error = %e, "local subtitles failed")
+                }
+            }
         }
         subs
     }
@@ -2853,6 +3995,12 @@ impl AddonService {
         let addons = self
             .addons_for::<dyn StreamAddon>(media, &ctx.db, user_id)
             .await;
+        Ok(Self::fetch_streams(addons, media, ctx)
+            .await
+            .into_iter()
+            .flat_map(|(_, streams)| streams)
+            .collect())
+    }
 
         let considered = addons.len();
         let addons = self.gate_unhealthy(addons);
@@ -2973,6 +4121,17 @@ impl AddonService {
                 Some(format!("slskd:{batch_id}"))
             }
         }
+    }
+
+    fn deduplicate_streams(streams: Vec<db::Media>) -> Vec<db::Media> {
+        let mut seen = std::collections::HashSet::new();
+        streams
+            .into_iter()
+            .filter(|stream| match Self::stream_dedup_key(stream) {
+                Some(key) => seen.insert(key),
+                None => true,
+            })
+            .collect()
     }
 }
 
@@ -3271,6 +4430,12 @@ fn inherit_missing_item_chapters(sources: &mut [db::Media]) -> usize {
 }
 
 impl AddonService {
+    /// Fetches `media`'s streams from the user's stream addons whose rows for
+    /// it are missing or older than [`STREAMS_TTL_SECS`], and leaves the
+    /// user's scope on `media` so [`db::Media::streams`] serves only those
+    /// addons' rows. Freshness is kept per (item, addon) in memory
+    /// (`db::Media::record_stream_fetches`), so users whose addon sets
+    /// overlap share the fetches of the addons they have in common.
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
     pub async fn refresh_streams(
         &self,
@@ -3392,26 +4557,22 @@ impl AddonService {
             else {
                 return None;
             };
-            let imdb_id = if media.kind == db::MediaKind::Episode {
+            // RemuxDB stores episodes under the series id, so an episode's own
+            // id would look up the wrong thing: no series id, no lookup.
+            let external_id = if media.kind == db::MediaKind::Episode {
                 media
                     .grandparent
                     .as_deref()
                     .and_then(|gp| {
                         gp.external_ids
-                            .imdb
-                            .as_deref()
+                            .stremio_lookup_id()
                     })
-                    .or(media
-                        .external_ids
-                        .imdb
-                        .as_deref())
             } else {
                 media
                     .external_ids
-                    .imdb
-                    .as_deref()
+                    .stremio_lookup_id()
             };
-            let Some(imdb_id) = imdb_id else {
+            let Some(external_id) = external_id else {
                 return None;
             };
             let cfg = db::Settings::get_config_or_default(&ctx.db).await;
@@ -3422,14 +4583,12 @@ impl AddonService {
                 return None;
             }
             let (season, episode) = if media.kind == db::MediaKind::Episode {
-                (
-                    media
-                        .parent_idx
-                        .map(|v| v as i32),
-                    media
-                        .idx
-                        .map(|v| v as i32),
-                )
+                let (Some(season), Some(episode)) = (media.parent_idx, media.idx)
+                else {
+                    // Without both, the lookup would be series-wide.
+                    return None;
+                };
+                (Some(season as i32), Some(episode as i32))
             } else {
                 (None, None)
             };
@@ -3438,12 +4597,23 @@ impl AddonService {
                 cfg.remuxdb_token
                     .as_deref(),
                 Some(crate::common::server_id().as_str()),
-                imdb_id,
+                &external_id,
                 season,
                 episode,
             )
             .await
         };
+        let addons: Vec<AddonRuntime> = self
+            .addons_for::<dyn StreamAddon>(media, &ctx.db, user_id)
+            .await
+            .into_iter()
+            .filter(|r| {
+                stale.contains(
+                    &r.row
+                        .id,
+                )
+            })
+            .collect();
         let probe_t = std::time::Instant::now();
         let (raw, probe_versions) = tokio::join!(
             self.get_streams(media, ctx, user_id),
@@ -3452,7 +4622,6 @@ impl AddonService {
                 probe_versions_fut,
             )
         );
-        let raw = raw?;
         let probe_versions = match probe_versions {
             Ok(v) => v,
             Err(_) => {
@@ -3460,26 +4629,41 @@ impl AddonService {
                 None
             }
         };
-        debug!(
-            raw_count = raw.len(),
-            remuxdb_elapsed = ?probe_t.elapsed(),
-            "raw streams fetched"
-        );
 
-        // Dedup by descriptor content; order preserves addon priority (DB load order).
-        // First occurrence wins, so higher-priority addons' streams survive.
-        let mut seen = std::collections::HashSet::new();
-        let deduped: Vec<db::Media> = raw
-            .into_iter()
-            .filter(|s| match Self::stream_dedup_key(s) {
-                Some(key) => seen.insert(key),
-                None => true,
-            })
-            .collect();
-
-        let sources: Vec<&str> = {
+        let now = chrono::Utc::now().naive_utc();
+        let mut sources: Vec<db::Media> = Vec::new();
+        for (addon_id, raw) in fetched {
+            // Dedup by descriptor content within the addon; first occurrence
+            // wins. Duplicates across addons are dropped when serving, by the
+            // user's addon priority.
+            let deduped = Self::deduplicate_streams(raw);
+            sources.extend(
+                deduped
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, mut s)| {
+                        // Stable ID derived from the addon and the content, so
+                        // the same stream always maps to the same UUID across
+                        // refreshes (safe upserts) and two addons returning the
+                        // same stream each keep their own row.
+                        let id_key = Self::stream_dedup_key(&s)
+                            .unwrap_or_else(|| format!("source_{idx}"));
+                        s.id = Uuid::new_v5(
+                            &media.id,
+                            format!("{addon_id}/{id_key}").as_bytes(),
+                        );
+                        s.parent_id = Some(media.id);
+                        s.runtime = media.runtime;
+                        s.idx = Some(idx as i64);
+                        s.created_at = now;
+                        s.updated_at = now;
+                        s
+                    }),
+            );
+        }
+        let source_names: Vec<&str> = {
             let mut seen = std::collections::HashSet::new();
-            deduped
+            sources
                 .iter()
                 .filter_map(|m| {
                     m.stream_info
@@ -3797,17 +4981,79 @@ struct AddonCatalogStream {
 
 #[async_trait]
 impl RemoteMediaStream for AddonCatalogStream {
-    async fn stream(
-        &self,
-        ctx: &AppContext,
-    ) -> Result<Pin<Box<dyn Stream<Item = db::Media> + Send>>> {
+    async fn stream(&self, ctx: &AppContext) -> Result<CatalogStream> {
         self.addon
-            .catalog_stream(ctx, &self.local_id)
+            .catalog_stream_tracked(ctx, &self.local_id)
             .await?
             .ok_or_else(|| {
                 anyhow!("catalog addon does not serve catalog '{}'", self.local_id)
             })
     }
+}
+
+/// Runs one addon's `meta_fetch` under `timeout`, and tries once more if that
+/// first attempt timed out.
+///
+/// A single flaky addon (observed: AIO/aiometadata hanging up to its own 30s
+/// upstream timeout) must not stall an entire item's refresh, hence the cap.
+/// But a timeout is final for the item, not just the call:
+/// `on_meta_fetch_timeout` blacklists the whole series for the rest of the
+/// run, so every episode under it silently skips the addon. During a large
+/// library refresh a burst of fetches can stall for a few seconds at once
+/// while the runtime is busy (Cinemeta answers in ~0.1s when idle), and one
+/// slow moment shouldn't cost a series its metadata. The second attempt gets
+/// the same timeout, so a genuinely hung addon costs at most twice the cap.
+/// Whether `e` is, or was caused by, an addon answering HTTP 404.
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<remux_sdks::ClientError>())
+        .any(|err| matches!(err, remux_sdks::ClientError::Http { status: 404, .. }))
+}
+
+async fn fetch_meta_with_retry(
+    addon: &dyn MetaAddon,
+    addon_name: &str,
+    media: &db::Media,
+    ctx: &AppContext,
+    config: &api::ServerConfiguration,
+    timeout: Duration,
+) -> Result<Option<db::Media>> {
+    if let Ok(result) =
+        tokio::time::timeout(timeout, addon.meta_fetch(media, ctx, config)).await
+    {
+        return result;
+    }
+
+    // The cooldown can have started while the first attempt was waiting.
+    // Same reasoning as the check before the first attempt: a retry that
+    // would only sit out the cooldown is a guaranteed timeout, so don't.
+    let cooldown = addon
+        .rate_limit_cooldown()
+        .await;
+    if cooldown >= timeout {
+        debug!(
+            id = %media.id,
+            addon = %addon_name,
+            cooldown = ?cooldown,
+            "not retrying addon meta_fetch: shared rate limit cooldown exceeds timeout"
+        );
+    } else {
+        let started = std::time::Instant::now();
+        let retried =
+            tokio::time::timeout(timeout, addon.meta_fetch(media, ctx, config)).await;
+        info!(
+            id = %media.id,
+            addon = %addon_name,
+            outcome = if retried.is_ok() { "answered" } else { "timed out again" },
+            elapsed = ?started.elapsed(),
+            "addon meta_fetch timed out, retried once"
+        );
+        if let Ok(result) = retried {
+            return result;
+        }
+    }
+    addon.on_meta_fetch_timeout(media);
+    Err(anyhow!("addon meta_fetch timed out after {:?}", timeout))
 }
 
 pub fn make_media_id(addon_id: Uuid, local_id: &str) -> String {
@@ -3965,6 +5211,90 @@ mod tests {
         }
     }
 
+    // Regression test for the duplicate-row race: two independent "new"
+    // stubs for the exact same content (same tmdb id, as if discovered via
+    // two different addon catalogs at once) must converge on a single row
+    // even when their `process_meta_item` calls genuinely race, because
+    // neither's pre-upsert dedup check can see the other's not-yet-committed
+    // insert. Correctness here depends on the per-kind external-id unique
+    // indexes (migrations/202609080002_media_external_id_unique_indexes.sql)
+    // plus the post-upsert id-correction check in `process_meta_item_inner`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_new_items_with_same_external_id_do_not_duplicate() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let ext = db::ExternalIds {
+            imdb: db::NonEmptyString::try_new("tt9999999").ok(),
+            tmdb: Some(999999),
+            ..Default::default()
+        };
+
+        let config = Arc::new(db::Settings::get_config_or_default(&ctx.db).await);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+
+        let a = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Race Movie".into(),
+            external_ids: ext.clone(),
+            ..Default::default()
+        };
+        let b = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Race Movie".into(),
+            external_ids: ext,
+            ..Default::default()
+        };
+
+        let task_a = tokio::spawn({
+            let addons = ctx
+                .addons
+                .clone();
+            let ctx = ctx.clone();
+            let config = config.clone();
+            let semaphore = semaphore.clone();
+            async move {
+                addons
+                    .process_meta_item(a, ctx, false, config, semaphore)
+                    .await
+            }
+        });
+        let task_b = tokio::spawn({
+            let addons = ctx
+                .addons
+                .clone();
+            let ctx = ctx.clone();
+            let config = config.clone();
+            let semaphore = semaphore.clone();
+            async move {
+                addons
+                    .process_meta_item(b, ctx, false, config, semaphore)
+                    .await
+            }
+        });
+
+        let (id_a, id_b) = tokio::join!(task_a, task_b);
+        let id_a = id_a.unwrap();
+        let id_b = id_b.unwrap();
+
+        assert_eq!(
+            id_a, id_b,
+            "both concurrent imports of the same content must converge on one row"
+        );
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM media WHERE kind = 'movie' AND json_extract(external_ids, '$.tmdb') = 999999",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "exactly one row should survive the race");
+    }
+
     #[test]
     fn the_addon_http_client_gets_its_configured_budgets() {
         let config = crate::Config {
@@ -4037,6 +5367,42 @@ mod tests {
         .await;
         assert!(timed_out.is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stream_dedup_preserves_addon_load_order() {
+        let first = torrent_stream("aaa", "Movie.2026.720p.WEBRip.mkv", 0);
+        let duplicate = torrent_stream("AAA", "Movie.2026.720p.WEBRip.mkv", 9);
+        let second = torrent_stream("bbb", "Movie.2026.2160p.BluRay.Remux.mkv", 0);
+        let expected = vec![
+            first
+                .stream_info
+                .as_ref()
+                .unwrap()
+                .filename
+                .clone(),
+            second
+                .stream_info
+                .as_ref()
+                .unwrap()
+                .filename
+                .clone(),
+        ];
+
+        let deduped = AddonService::deduplicate_streams(vec![first, duplicate, second]);
+        let filenames: Vec<_> = deduped
+            .iter()
+            .map(|stream| {
+                stream
+                    .stream_info
+                    .as_ref()
+                    .unwrap()
+                    .filename
+                    .clone()
+            })
+            .collect();
+
+        assert_eq!(filenames, expected);
     }
 
     fn make_image(path: &str) -> db::MediaImage {
@@ -4211,11 +5577,11 @@ mod tests {
     #[test]
     fn highest_priority_addon_wins_description() {
         let high = db::Media {
-            description: Some("from high priority".into()),
+            description: db::NonEmptyString::try_new("from high priority").ok(),
             ..Default::default()
         };
         let low = db::Media {
-            description: Some("from low priority".into()),
+            description: db::NonEmptyString::try_new("from low priority").ok(),
             ..Default::default()
         };
         // high priority addon is first (lower priority number, ORDER BY priority ASC)
@@ -4223,7 +5589,8 @@ mod tests {
         assert_eq!(
             result
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("from high priority")
         );
     }
@@ -4235,14 +5602,15 @@ mod tests {
             ..Default::default()
         };
         let low = db::Media {
-            description: Some("fallback".into()),
+            description: db::NonEmptyString::try_new("fallback").ok(),
             ..Default::default()
         };
         let result = accumulate(vec![high, low], true);
         assert_eq!(
             result
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("fallback")
         );
     }
@@ -4295,21 +5663,62 @@ mod tests {
         );
     }
 
+    /// What the addons no longer return is cleared, unless locked; what they
+    /// return is left to the merge. Trailers become an empty list.
+    #[test]
+    fn clear_missing_clears_what_no_addon_returns() {
+        let mut media = db::Media {
+            description: db::NonEmptyString::try_new("Old.").ok(),
+            runtime: Some(5400),
+            country: Some("US".into()),
+            original_language: Some("en".into()),
+            trailers: Some(vec![db::Trailer {
+                source: db::TrailerSource::Url(
+                    "https://trailerio.example/a.mp4".into(),
+                ),
+                name: None,
+            }]),
+            locked_fields: vec![db::MetadataField::Runtime],
+            ..Default::default()
+        };
+        let returned = db::Media {
+            original_language: Some("fr".into()),
+            ..Default::default()
+        };
+        clear_missing(&mut media, &returned);
+
+        assert_eq!(media.description, None);
+        assert_eq!(media.country, None);
+        assert_eq!(media.runtime, Some(5400));
+        assert_eq!(
+            media
+                .original_language
+                .as_deref(),
+            Some("en")
+        );
+        assert_eq!(media.trailers, Some(vec![]));
+        assert_eq!(
+            media.cleared,
+            [db::ClearedField::Description, db::ClearedField::Country]
+        );
+    }
+
     #[test]
     fn force_refresh_replaces_existing_media_values() {
         let patch = db::Media {
-            description: Some("new description".into()),
+            description: db::NonEmptyString::try_new("new description").ok(),
             ..Default::default()
         };
         let mut media = db::Media {
-            description: Some("old description".into()),
+            description: db::NonEmptyString::try_new("old description").ok(),
             ..Default::default()
         };
         apply_meta(&mut media, patch, true);
         assert_eq!(
             media
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("new description")
         );
     }
@@ -4317,18 +5726,19 @@ mod tests {
     #[test]
     fn no_force_refresh_preserves_existing_media_values() {
         let patch = db::Media {
-            description: Some("new description".into()),
+            description: db::NonEmptyString::try_new("new description").ok(),
             ..Default::default()
         };
         let mut media = db::Media {
-            description: Some("old description".into()),
+            description: db::NonEmptyString::try_new("old description").ok(),
             ..Default::default()
         };
         apply_meta(&mut media, patch, false);
         assert_eq!(
             media
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("old description")
         );
     }
@@ -4410,6 +5820,52 @@ mod tests {
         assert!(!episode_in_active_window(&child));
     }
 
+    // A freshly fetched TMDB episode carries its air date in `released_at` and
+    // never a digital date, so an old episode must read as inactive from the
+    // air date alone, not be refreshed every night forever.
+    #[test]
+    fn old_air_date_without_digital_date_is_inactive() {
+        let child = db::Media {
+            released_at: Some(days_ago(400)),
+            ..Default::default()
+        };
+        assert!(!episode_in_active_window(&child));
+    }
+
+    #[test]
+    fn recent_air_date_without_digital_date_is_active() {
+        let child = db::Media {
+            released_at: Some(days_ago(10)),
+            ..Default::default()
+        };
+        assert!(episode_in_active_window(&child));
+    }
+
+    #[test]
+    fn upcoming_air_date_without_digital_date_is_active() {
+        let child = db::Media {
+            released_at: Some(days_from_now(7)),
+            ..Default::default()
+        };
+        assert!(episode_in_active_window(&child));
+    }
+
+    // The stored digital date wins over the freshly fetched row, which has none.
+    #[test]
+    fn stored_old_digital_date_makes_fresh_row_inactive() {
+        let child = db::Media::default();
+        assert!(!episode_in_active_window_with(&child, Some(days_ago(300))));
+    }
+
+    #[test]
+    fn stored_recent_digital_date_makes_fresh_row_active() {
+        let child = db::Media {
+            released_at: Some(days_ago(400)),
+            ..Default::default()
+        };
+        assert!(episode_in_active_window_with(&child, Some(days_ago(5))));
+    }
+
     // --- series_is_active ---
 
     #[test]
@@ -4460,6 +5916,119 @@ mod tests {
         assert_eq!(media.title, "S3E4 - Tumbleton");
     }
 
+    /// Re:Zero: RemuxDB averages IMDb 8.3, MAL 8.2, Trakt 8.3, ... to 8.3;
+    /// TMDB alone, weighted towards the 6.5 prior, gives 7.49. A refresh must
+    /// keep the average the daily sync set, also with "replace all metadata".
+    #[test]
+    fn refresh_keeps_the_remuxdb_audience_rating() {
+        let mut stored = db::Media {
+            rating_audience: Some(8.3),
+            external_ratings: Some(db::ExternalRatings {
+                tmdb: Some(db::Rating {
+                    score: 8.1,
+                    vote_count: Some(819),
+                }),
+                remuxdb: Some(db::RemuxDbRatings {
+                    score_average: Some(8.3),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        let tmdb = db::ExternalRatings {
+            tmdb: Some(db::Rating {
+                score: 8.1,
+                vote_count: Some(822),
+            }),
+            ..Default::default()
+        };
+        let patch = db::Media {
+            rating_audience: tmdb.audience_rating(),
+            external_ratings: Some(tmdb),
+            ..Default::default()
+        };
+        for replace in [false, true] {
+            let mut item = stored.clone();
+            merge_media(&mut item, &patch, replace);
+            assert_eq!(item.rating_audience, Some(8.3), "replace={replace}");
+            assert_eq!(
+                item.external_ratings
+                    .as_ref()
+                    .and_then(|r| r
+                        .tmdb
+                        .as_ref())
+                    .and_then(|r| r.vote_count),
+                Some(if replace { 822 } else { 819 })
+            );
+        }
+
+        // Nor may a Stremio addon's imdbRating when TMDB sent nothing, e.g.
+        // because it timed out.
+        let cinemeta = db::Media {
+            rating_audience: Some(7.9),
+            ..Default::default()
+        };
+        let mut item = stored.clone();
+        merge_media(&mut item, &cinemeta, true);
+        assert_eq!(item.rating_audience, Some(8.3));
+
+        // Without a RemuxDB average the provider's score is used, as before.
+        stored.external_ratings = None;
+        stored.rating_audience = None;
+        merge_media(&mut stored, &patch, false);
+        assert!(
+            (stored
+                .rating_audience
+                .unwrap()
+                - 7.49)
+                .abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn merge_media_merges_translations_by_language_and_field() {
+        let text = |language: &str, title: Option<&str>, description: Option<&str>| {
+            db::TranslatedText {
+                language: language
+                    .parse()
+                    .unwrap(),
+                title: title.map(str::to_string),
+                description: description.map(str::to_string),
+                primary_image: None,
+            }
+        };
+        let mut target = db::Media {
+            translations: vec![
+                text("es", Some("A es"), None),
+                text("fr", Some("A fr"), Some("A fr overview")),
+            ],
+            ..Default::default()
+        };
+        let source = db::Media {
+            translations: vec![
+                text("es", Some("B es"), Some("B es overview")),
+                text("de", Some("B de"), None),
+            ],
+            ..Default::default()
+        };
+        merge_media(&mut target, &source, false);
+        assert_eq!(
+            target.translations,
+            vec![
+                text("es", Some("A es"), Some("B es overview")),
+                text("fr", Some("A fr"), Some("A fr overview")),
+                text("de", Some("B de"), None),
+            ]
+        );
+
+        merge_media(&mut target, &source, true);
+        assert_eq!(
+            target.translations[0],
+            text("es", Some("B es"), Some("B es overview"))
+        );
+    }
+
     #[test]
     fn merge_media_respects_locked_name() {
         let mut target = db::Media {
@@ -4482,13 +6051,13 @@ mod tests {
     fn merge_media_respects_is_locked() {
         let mut target = db::Media {
             title: "User Title".to_string(),
-            description: Some("User Overview".to_string()),
+            description: db::NonEmptyString::try_new("User Overview").ok(),
             is_locked: true,
             ..Default::default()
         };
         let source = db::Media {
             title: "Provider Title".to_string(),
-            description: Some("Provider Overview".to_string()),
+            description: db::NonEmptyString::try_new("Provider Overview").ok(),
             ..Default::default()
         };
         merge_media(&mut target, &source, true);
@@ -4496,7 +6065,8 @@ mod tests {
         assert_eq!(
             target
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("User Overview")
         );
     }
@@ -4508,14 +6078,15 @@ mod tests {
             ..Default::default()
         };
         let source = db::Media {
-            description: Some("Provider Overview".to_string()),
+            description: db::NonEmptyString::try_new("Provider Overview").ok(),
             ..Default::default()
         };
         merge_media(&mut target, &source, true);
         assert_eq!(
             target
                 .description
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("Provider Overview"),
             "unlocked Overview must still be updated"
         );
@@ -4548,6 +6119,116 @@ mod tests {
         assert_ne!(
             AddonService::stream_dedup_key(&first),
             AddonService::stream_dedup_key(&second)
+        );
+    }
+
+    #[tokio::test]
+    async fn save_pending_relations_preserves_locked_cast() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let item = db::Media {
+            id: Uuid::new_v4(),
+            title: "Locked Cast Series".to_string(),
+            kind: db::MediaKind::Series,
+            locked_fields: vec![db::MetadataField::Cast],
+            ..Default::default()
+        };
+        let actor_tmdb_id = 42i64;
+        let director_tmdb_id = 43i64;
+        let actor = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Person,
+                &actor_tmdb_id.to_string(),
+            ),
+            title: "Actor".to_string(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(actor_tmdb_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let director = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Person,
+                &director_tmdb_id.to_string(),
+            ),
+            title: "Director".to_string(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(director_tmdb_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let genre = db::Media {
+            id: Uuid::new_v4(),
+            title: "Drama".to_string(),
+            kind: db::MediaKind::Genre,
+            ..Default::default()
+        };
+        let item_id = item.id;
+        let actor_id = actor.id;
+        let director_id = director.id;
+        db::Media::upsert(
+            &ctx.db,
+            &[item.clone(), actor.clone(), director.clone(), genre.clone()],
+        )
+        .await
+        .unwrap();
+        db::MediaRelation::upsert(
+            &ctx.db,
+            &[
+                db::MediaRelation {
+                    left_media_id: item.id,
+                    right_media_id: actor.id,
+                    role: Some(db::RelationRole::Actor),
+                    ..Default::default()
+                },
+                db::MediaRelation {
+                    left_media_id: item.id,
+                    right_media_id: director.id,
+                    role: Some(db::RelationRole::Director),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Simulate a RefreshLibrary patch that only carries genre relations —
+        // `apply_meta` deliberately omits Person relations when Cast is locked
+        // (see the merge-time filter above), so the refreshed item's pending
+        // relations never include the existing actor/director.
+        let refreshed = db::Media {
+            relations: Some(vec![(
+                db::MediaRelation {
+                    left_media_id: item.id,
+                    right_media_id: genre.id,
+                    ..Default::default()
+                },
+                genre,
+            )]),
+            ..item
+        };
+        save_pending_relations(ctx, &[refreshed]).await;
+
+        let relations = db::MediaRelation::get_by_left_ids(&ctx.db, &[item_id])
+            .await
+            .unwrap();
+        assert!(
+            relations
+                .iter()
+                .any(|relation| relation.right_media_id == actor_id),
+            "Cast-locked actor relation must survive a refresh that omits it"
+        );
+        assert!(
+            relations
+                .iter()
+                .any(|relation| relation.right_media_id == director_id),
+            "Cast-locked crew (director) relation must survive a refresh that omits it"
         );
     }
 
